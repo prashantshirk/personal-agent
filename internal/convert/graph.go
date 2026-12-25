@@ -96,11 +96,10 @@ func graphAccessToken(ctx context.Context, tokenFile string) (string, error) {
 // PLACEHOLDER_GRAPH_CONVERT
 // GraphDocxToPDF converts a document to PDF using Microsoft Graph (real Office rendering).
 func GraphDocxToPDF(ctx context.Context, tokenFile, src, dst, ext string) error {
-	at, err := graphAccessToken(ctx, tokenFile)
-	if err != nil {
+	if err := checkSource(src); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(src)
+	at, err := graphAccessToken(ctx, tokenFile)
 	if err != nil {
 		return err
 	}
@@ -111,7 +110,7 @@ func GraphDocxToPDF(ctx context.Context, tokenFile, src, dst, ext string) error 
 		ext = "." + ext
 	}
 	remote := fmt.Sprintf("SecondBrainTmp/conv-%d%s", time.Now().UnixNano(), strings.ToLower(ext))
-	id, err := graphUpload(ctx, at, remote, data)
+	id, err := graphUpload(ctx, at, remote, src)
 	if err != nil {
 		return err
 	}
@@ -119,12 +118,22 @@ func GraphDocxToPDF(ctx context.Context, tokenFile, src, dst, ext string) error 
 	return graphDownloadPDF(ctx, at, id, dst)
 }
 
-func graphUpload(ctx context.Context, at, remotePath string, data []byte) (string, error) {
-	u := graphBase + "/me/drive/root:/" + remotePath + ":/content"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
+func graphUpload(ctx context.Context, at, remotePath, src string) (string, error) {
+	file, err := os.Open(src)
 	if err != nil {
 		return "", err
 	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	u := graphBase + "/me/drive/root:/" + remotePath + ":/content"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, file)
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = info.Size()
 	req.Header.Set("Authorization", "Bearer "+at)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := graphClient().Do(req)
@@ -147,6 +156,7 @@ func graphUpload(ctx context.Context, at, remotePath string, data []byte) (strin
 	}
 	return item.ID, nil
 }
+
 // PLACEHOLDER_GRAPH_DOWNLOAD
 func graphDownloadPDF(ctx context.Context, at, id, dst string) error {
 	u := fmt.Sprintf("%s/me/drive/items/%s/content?format=pdf", graphBase, id)

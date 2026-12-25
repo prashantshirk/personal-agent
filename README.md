@@ -4,6 +4,16 @@ A self-hosted single-user Telegram assistant built in Go. It stores notes, remin
 
 Create scheduled tasks in natural language (for example, “Every day at 7am, send me an AI news report” or “Send file #8 tomorrow at 7pm with a note to fill it out”). Use `/schedules` to list them, then ask the assistant to cancel a schedule by its ID. Reports use the configured LLM and Firecrawl daily limits.
 
+## Everyday features
+
+- `/menu` opens every feature as buttons; `/today` shows the day's plan.
+- Tasks with due dates: "file GST by Friday".
+- Morning brief: `/brief 7:30`, or `/brief 7:30 | AI news` to add a web topic; `/brief off` stops it.
+- Expenses: "spent 250 on lunch", `/expenses month`, CSV export.
+- Lists with tap-to-tick items, habits with streaks, and document expiry alerts (`/expires <file id> <date>`).
+- `/memories` shows notes from this day; `/save <link>` summarises a link for later.
+- `/reindex` reads images and failed files again after OCR changes.
+
 ## Project docs
 
 - [Full design and source of truth](docs/DESIGN.md)

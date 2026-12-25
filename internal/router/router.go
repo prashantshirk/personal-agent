@@ -2,7 +2,7 @@ package router
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,9 +21,12 @@ import (
 	"secondbrain/internal/notes"
 	"secondbrain/internal/ntfy"
 	"secondbrain/internal/reminders"
+	"secondbrain/internal/scheduler"
 	"secondbrain/internal/search"
+	"secondbrain/internal/searchui"
 	"secondbrain/internal/stt"
 	"secondbrain/internal/telegram"
+	"secondbrain/internal/tracker"
 )
 
 type Router struct {
@@ -36,6 +39,12 @@ type Router struct {
 	brain       *llm.Brain
 	fileService *files.Service
 	backups     *backup.Service
+	schedules   *scheduler.Service
+	tracker     *tracker.Service
+	base        context.Context
+	stop        context.CancelFunc
+	workers     sync.WaitGroup
+	lanes       map[string]chan queued
 	// searchMu/searches/searchSeq hold only the last page of in-memory
 	// search state (query + offset), keyed by a small sequence number in
 	// the callback. No file or note contents are stored here, the map is
@@ -50,104 +59,10 @@ type searchState struct {
 	offset int
 }
 
-func New(cfg config.Config, database *db.DB, api *telegram.Client, reminderService *reminders.Service, brain *llm.Brain, fileService *files.Service, backupService *backup.Service, logger *slog.Logger) *Router {
-	return &Router{cfg: cfg, db: database, api: api, log: logger, reminders: reminderService, brain: brain, fileService: fileService, backups: backupService, startedAt: time.Now(), searches: make(map[int64]searchState)}
+func New(cfg config.Config, database *db.DB, api *telegram.Client, reminderService *reminders.Service, brain *llm.Brain, fileService *files.Service, backupService *backup.Service, scheduleService *scheduler.Service, trackerService *tracker.Service, logger *slog.Logger) *Router {
+	return &Router{cfg: cfg, db: database, api: api, log: logger, reminders: reminderService, brain: brain, fileService: fileService, backups: backupService, schedules: scheduleService, tracker: trackerService, startedAt: time.Now(), searches: make(map[int64]searchState)}
 }
 func AllowedUser(userID, allowed int64) bool { return userID != 0 && userID == allowed }
-
-func (r *Router) Handle(ctx context.Context, u telegram.Update) {
-	if u.CallbackQuery != nil {
-		if !AllowedUser(u.CallbackQuery.From.ID, r.cfg.AllowedUserID) {
-			r.log.Info("ignored callback", "callback_id", u.CallbackQuery.ID)
-			return
-		}
-		encoded, _ := json.Marshal(u)
-		id, err := r.db.LogInbox(ctx, "callback", string(encoded))
-		if err != nil {
-			r.log.Error("inbox write failed", "update_id", u.UpdateID, "error", err)
-			return
-		}
-		err = r.handleCallback(ctx, *u.CallbackQuery)
-		r.db.MarkInbox(ctx, id, err)
-		if err != nil {
-			r.log.Error("callback processing failed", "update_id", u.UpdateID, "error", err)
-		}
-		return
-	}
-	m := u.Message
-	if m == nil {
-		m = u.EditedMessage
-	}
-	if m == nil {
-		return
-	}
-	if m.From == nil || !AllowedUser(m.From.ID, r.cfg.AllowedUserID) {
-		r.log.Info("ignored update", "update_id", u.UpdateID)
-		return
-	}
-	encoded, _ := json.Marshal(u)
-	kind := "message"
-	if m.Text != "" {
-		kind = "text"
-	}
-	if m.Voice != nil {
-		kind = "voice"
-	}
-	if m.Document != nil {
-		kind = "file"
-	}
-	if len(m.Photo) > 0 {
-		kind = "photo"
-	}
-	if m.Video != nil {
-		kind = "video"
-	}
-	id, err := r.db.LogInbox(ctx, kind, string(encoded))
-	if err != nil {
-		r.log.Error("inbox write failed", "update_id", u.UpdateID, "error", err)
-		return
-	}
-	if m.Voice != nil {
-		err = r.handleVoice(ctx, m, id)
-	} else if m.Document != nil || len(m.Photo) > 0 || m.Video != nil {
-		err = r.handleFile(ctx, m)
-	} else if m.Text == "" {
-		r.db.MarkInbox(ctx, id, nil)
-		return
-	} else {
-		if transcriptID, origin, ok := r.editingTranscript(ctx, m.Chat.ID); ok {
-			if err = r.undoEffects(ctx, origin); err == nil {
-				_, err = r.db.ExecContext(ctx, `UPDATE pending_transcripts SET text=?,status='corrected' WHERE id=?`, m.Text, transcriptID)
-			}
-			if err == nil {
-				err = r.handleTextFromInbox(ctx, m, m.Text, origin)
-			}
-		} else {
-			err = r.handleTextFromInbox(ctx, m, m.Text, 0)
-		}
-	}
-	r.db.MarkInbox(ctx, id, err)
-	if err != nil {
-		r.log.Error("update processing failed", "update_id", u.UpdateID, "error", err)
-	}
-}
-
-const helpText = "🤖 Second Brain Bot\n──────────────\n\nTap /menu for quick actions, or use:\n/note <text> — save a note\n/find <query> — search your notes and files first (local only)\n/remind <when> | <text> — set a reminder; say urgent/critical/max priority for a repeating phone alarm\n/reminders — upcoming reminders\n/schedules — scheduled reports, messages and files\n/task <text> — add a task\n/tasks — open tasks\n/done <id> — mark a reminder or task done\n/cancel <id> — cancel a reminder\n/today — today's reminders and open tasks\n/files — browse saved files\n/status — RAM, disk, jobs and next reminder\n/usage — LLM tokens today\n/forget — clear recent chat memory\n\n🔍 Search rule: “find …” always searches your local index first. The web is used only when local finds nothing, or when you explicitly say “search the web”.\n🎙 Voice: tap Edit to correct a transcript, Undo to remove what it created — the message itself updates to confirm.\n📸 Photos: send images as a File (not a Photo) for the sharpest OCR."
-
-func menuKeyboard() telegram.InlineKeyboardMarkup {
-	return telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
-		{{Text: "📅 Today", CallbackData: "menu:today"}, {Text: "⏰ Reminders", CallbackData: "menu:reminders"}},
-		{{Text: "✅ Tasks", CallbackData: "menu:tasks"}, {Text: "📂 Files", CallbackData: "menu:files"}},
-		{{Text: "🗓 Schedules", CallbackData: "menu:schedules"}, {Text: "📊 Status", CallbackData: "menu:status"}},
-		{{Text: "❓ Help", CallbackData: "menu:help"}},
-	}}
-}
-
-func backToMenuKeyboard() telegram.InlineKeyboardMarkup {
-	return telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
-		{{Text: "⬅ Menu", CallbackData: "menu:home"}},
-	}}
-}
 
 func truncateRunes(s string, n int) string {
 	r := []rune(s)
@@ -207,7 +122,9 @@ func (r *Router) sendLongWithFirst(ctx context.Context, chatID, firstID int64, t
 	for i, chunk := range chunks {
 		if i == 0 && firstID > 0 {
 			if err := r.api.EditMessageText(ctx, chatID, firstID, chunk); err != nil {
-				return r.api.SendMessage(ctx, chatID, chunk)
+				if err := r.api.SendMessage(ctx, chatID, chunk); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -218,86 +135,19 @@ func (r *Router) sendLongWithFirst(ctx context.Context, chatID, firstID int64, t
 	return nil
 }
 
-// todayAgenda is deliberately local and cheap: two small, bounded SQLite
-// queries, no LLM call, no file reads. Times are shown in the configured
-// timezone; due_at is stored in UTC.
-func (r *Router) todayAgenda(ctx context.Context) (string, error) {
-	loc := r.reminders.Location()
-	now := time.Now().In(loc)
-	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	dayEnd := dayStart.AddDate(0, 0, 1)
-	var b strings.Builder
-	fmt.Fprintf(&b, "📅 Today — %s\n", now.Format("Mon Jan 2"))
-	b.WriteString("\n⏰ Reminders due today:\n")
-	rows, err := r.db.QueryContext(ctx, `SELECT body, due_at, critical FROM reminders WHERE status IN ('scheduled','fired') AND due_at >= ? AND due_at < ? ORDER BY due_at LIMIT 20`, dayStart.UTC().Format(time.RFC3339Nano), dayEnd.UTC().Format(time.RFC3339Nano))
-	if err != nil {
-		return "", err
-	}
-	count := 0
-	for rows.Next() {
-		var body, due string
-		var critical int
-		if err := rows.Scan(&body, &due, &critical); err != nil {
-			rows.Close()
-			return "", err
-		}
-		t, _ := time.Parse(time.RFC3339Nano, due)
-		fmt.Fprintf(&b, "• %s — %s", t.In(loc).Format("15:04"), body)
-		if critical != 0 {
-			b.WriteString(" [critical]")
-		}
-		b.WriteByte('\n')
-		count++
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	if count == 0 {
-		b.WriteString("None.\n")
-	}
-	b.WriteString("\n✅ Open tasks:\n")
-	taskRows, err := r.db.QueryContext(ctx, `SELECT id, body FROM tasks WHERE status='open' ORDER BY id DESC LIMIT 10`)
-	if err != nil {
-		return "", err
-	}
-	taskCount := 0
-	for taskRows.Next() {
-		var id int64
-		var body string
-		if err := taskRows.Scan(&id, &body); err != nil {
-			taskRows.Close()
-			return "", err
-		}
-		fmt.Fprintf(&b, "• #%d %s\n", id, body)
-		taskCount++
-	}
-	taskRows.Close()
-	if err := taskRows.Err(); err != nil {
-		return "", err
-	}
-	if taskCount == 0 {
-		b.WriteString("None.\n")
-	}
-	return b.String(), nil
-}
-
 func (r *Router) handleTextFromInbox(ctx context.Context, m *telegram.Message, text string, originInboxID int64) error {
 	text = strings.TrimSpace(text)
 	lower := strings.ToLower(text)
-	switch {
-	case lower == "/start" || lower == "/help":
-		return r.api.SendMessageWithKeyboard(ctx, m.Chat.ID, helpText, menuKeyboard())
-	case lower == "/menu":
-		return r.api.SendMessageWithKeyboard(ctx, m.Chat.ID, "🏠 Second Brain menu", menuKeyboard())
-	case lower == "/today":
-		body, err := r.todayAgenda(ctx)
-		if err != nil {
+	if lower == "/start" {
+		if err := r.api.SendReplyKeyboard(ctx, m.Chat.ID, "👋 Welcome! These buttons stay at the bottom for quick access.", [][]string{{"📅 Today", "✅ Tasks", "🏠 Menu"}}); err != nil {
 			return err
 		}
-		return r.api.SendMessageWithKeyboard(ctx, m.Chat.ID, body, backToMenuKeyboard())
-	case strings.HasPrefix(lower, "/status"):
-		return r.api.SendMessage(ctx, m.Chat.ID, r.status(ctx))
+		return r.sendView(ctx, m.Chat.ID, "help")
+	}
+	if handled, err := r.handleFeature(ctx, m.Chat.ID, text, originInboxID); handled {
+		return err
+	}
+	switch {
 	case lower == "/forget" || lower == "/clear":
 		if r.brain == nil {
 			return r.api.SendMessage(ctx, m.Chat.ID, "Chat memory is not configured.")
@@ -314,32 +164,11 @@ func (r *Router) handleTextFromInbox(ctx context.Context, m *telegram.Message, t
 		return r.handleSearchRequest(ctx, m.Chat.ID, query)
 	case lower == "/remind" || strings.HasPrefix(lower, "/remind "):
 		return r.createReminderFrom(ctx, m.Chat.ID, strings.TrimSpace(text[len("/remind"):]), originInboxID)
-	case lower == "/reminders":
-		body, err := r.reminders.ListReminders(ctx)
-		if err != nil {
-			return err
-		}
-		return r.api.SendMessage(ctx, m.Chat.ID, body)
-	case lower == "/schedules":
-		if r.brain == nil {
-			return r.api.SendMessage(ctx, m.Chat.ID, "Scheduled tasks are unavailable because the assistant is not configured.")
-		}
-		body, err := r.brain.ListSchedules(ctx, m.Chat.ID)
-		if err != nil {
-			return err
-		}
-		return r.api.SendMessage(ctx, m.Chat.ID, body)
-	case lower == "/tasks":
-		body, err := r.reminders.ListTasks(ctx)
-		if err != nil {
-			return err
-		}
-		return r.api.SendMessage(ctx, m.Chat.ID, body)
 	case lower == "/files":
 		if r.fileService == nil {
 			return r.api.SendMessage(ctx, m.Chat.ID, "File storage is not configured.")
 		}
-		return r.api.SendMessageWithKeyboard(ctx, m.Chat.ID, "📂 Your files — choose a category:", filesCategoryKeyboard())
+		return r.sendView(ctx, m.Chat.ID, "files")
 	case strings.HasPrefix(lower, "/tag "):
 		if r.fileService == nil {
 			return r.api.SendMessage(ctx, m.Chat.ID, "File storage is not configured.")
@@ -368,29 +197,34 @@ func (r *Router) handleTextFromInbox(ctx context.Context, m *telegram.Message, t
 		if err != nil {
 			return r.api.SendMessage(ctx, m.Chat.ID, "I couldn't find that file.")
 		}
-		kb := telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{{{Text: "Delete permanently", CallbackData: fmt.Sprintf("delete:yes:%d", actionID)}, {Text: "Keep file", CallbackData: fmt.Sprintf("delete:no:%d", actionID)}}}}
-		return r.api.SendMessageWithKeyboard(ctx, m.Chat.ID, "Confirm permanent file deletion?", kb)
+		body, _, err := r.fileCard(ctx, id)
+		if err != nil {
+			return err
+		}
+		return r.say(ctx, m.Chat.ID, body+"\n\n⚠️ <b>Delete this file permanently?</b>", deleteKeyboard(actionID).InlineKeyboard...)
 	case strings.HasPrefix(lower, "/task "):
-		id, err := r.reminders.AddTaskFrom(ctx, strings.TrimSpace(text[len("/task "):]), originInboxID)
+		body, when, _ := strings.Cut(text[len("/task "):], "|")
+		id, due, err := r.reminders.AddTaskDue(ctx, strings.TrimSpace(body), strings.TrimSpace(when), originInboxID)
 		if err != nil {
-			return err
+			return r.say(ctx, m.Chat.ID, "I couldn't add that task: "+esc(err.Error()))
 		}
-		return r.api.SendMessage(ctx, m.Chat.ID, fmt.Sprintf("Added task #%d.", id))
+		message := "✅ Task added: <b>" + esc(clip(body, 300)) + "</b>"
+		if !due.IsZero() {
+			message += "\n📆 Due " + friendlyTime(due, time.Now().In(r.reminders.Location()))
+		}
+		return r.say(ctx, m.Chat.ID, message, []button{{Text: "↩️ Undo", CallbackData: fmt.Sprintf("undo:task:%d", id)}, {Text: "📋 All tasks", CallbackData: "menu:tasks"}})
 	case strings.HasPrefix(lower, "/done "):
-		id, err := strconv.ParseInt(strings.TrimSpace(text[len("/done "):]), 10, 64)
-		if err != nil {
-			return r.api.SendMessage(ctx, m.Chat.ID, "Usage: /done <id>")
-		}
-		if err = r.reminders.Done(ctx, id); err != nil {
-			return err
-		}
-		return r.api.SendMessage(ctx, m.Chat.ID, "Marked done.")
+		return r.completeByID(ctx, m.Chat.ID, strings.TrimSpace(text[len("/done "):]))
 	case strings.HasPrefix(lower, "/cancel "):
 		id, err := strconv.ParseInt(strings.TrimSpace(text[len("/cancel "):]), 10, 64)
 		if err != nil {
 			return r.api.SendMessage(ctx, m.Chat.ID, "Usage: /cancel <id>")
 		}
-		if err = r.reminders.Cancel(ctx, id); err != nil {
+		err = r.reminders.Cancel(ctx, id)
+		if errors.Is(err, reminders.ErrNotFound) {
+			return r.api.SendMessage(ctx, m.Chat.ID, "I couldn't find an active reminder with that number.")
+		}
+		if err != nil {
 			return err
 		}
 		return r.api.SendMessage(ctx, m.Chat.ID, "Cancelled reminder.")
@@ -423,10 +257,11 @@ func (r *Router) handleTextFromInbox(ctx context.Context, m *telegram.Message, t
 		if body == "" {
 			return r.api.SendMessage(ctx, m.Chat.ID, "Usage: /note <text>")
 		}
-		if _, err := notes.New(r.db).AddWithOrigin(ctx, body, noteSource(originInboxID), originInboxID); err != nil {
+		id, err := notes.New(r.db).AddWithOrigin(ctx, body, noteSource(originInboxID), originInboxID)
+		if err != nil {
 			return err
 		}
-		return r.api.SendMessage(ctx, m.Chat.ID, "Saved note.")
+		return r.say(ctx, m.Chat.ID, "📝 Note saved.", []button{{Text: "↩️ Undo", CallbackData: fmt.Sprintf("undo:note:%d", id)}, {Text: "👁 Open", CallbackData: fmt.Sprintf("note:view:%d", id)}})
 	default:
 		if isLocalSearch(text) && !r.cfg.LLMSearchIntent {
 			return r.handleSearchRequest(ctx, m.Chat.ID, searchRemainder(text))
@@ -451,7 +286,9 @@ func (r *Router) handleTextFromInbox(ctx context.Context, m *telegram.Message, t
 		_ = r.api.SendChatAction(ctx, m.Chat.ID, "typing")
 		placeholderID, _ := r.api.SendMessageID(ctx, m.Chat.ID, "Thinking…")
 		stopSpinner := r.startSpinner(ctx, m.Chat.ID, placeholderID, "Thinking…")
-		answer, err := r.brain.Handle(ctx, text, m.Chat.ID, originInboxID)
+		brainCtx, cancel := context.WithTimeout(ctx, 100*time.Second)
+		answer, err := r.brain.Handle(brainCtx, text, m.Chat.ID, originInboxID)
+		cancel()
 		stopSpinner()
 		if err != nil {
 			r.log.Warn("LLM request failed; saved message as note", "error", err)
@@ -543,7 +380,9 @@ func (r *Router) handleSearchRequest(ctx context.Context, chatID int64, query st
 		return r.api.SendMessage(ctx, chatID, "🔍 No local matches found.\n\nTip: send a file or note first, or say “search the web for …” if web search is configured.")
 	}
 	placeholderID, _ := r.api.SendMessageID(ctx, chatID, "🔍 No local matches — searching the web…")
-	report, err := r.brain.RunReport(ctx, chatID, query)
+	reportCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	report, err := r.brain.RunReport(reportCtx, chatID, query)
+	cancel()
 	if err != nil {
 		if placeholderID > 0 {
 			return r.api.EditMessageText(ctx, chatID, placeholderID, "🔍 No local matches found, and the web search failed. Try a different word.")
@@ -560,7 +399,7 @@ func (r *Router) sendLocalSearch(ctx context.Context, chatID int64, query string
 	results, mode, err := search.Query(ctx, r.db.DB, query, 10, offset)
 	if err != nil {
 		_ = r.api.SendMessage(ctx, chatID, "I couldn't parse that search. Use dates as YYYY-MM-DD.")
-		return false, err
+		return false, fmt.Errorf("%w: %w", errReported, err)
 	}
 	if len(results) == 0 {
 		return false, nil
@@ -576,73 +415,9 @@ func (r *Router) sendLocalSearch(ctx context.Context, chatID int64, query string
 	}
 	r.searches[seq] = searchState{query: query, offset: offset}
 	r.searchMu.Unlock()
-	answer, keyboard := formatSearchResults(results, mode, offset, seq)
-	if len(keyboard) > 0 {
-		_, err := r.api.SendMessageWithKeyboardID(ctx, chatID, answer, telegram.InlineKeyboardMarkup{InlineKeyboard: keyboard})
-		return true, err
-	}
-	return true, r.api.SendMessage(ctx, chatID, answer)
-}
-
-func (r *Router) replySearch(ctx context.Context, chatID int64, query string, offset int) error {
-	found, err := r.sendLocalSearch(ctx, chatID, query, offset)
-	if err != nil {
-		return err
-	}
-	if found {
-		return nil
-	}
-	if offset > 0 {
-		return r.api.SendMessage(ctx, chatID, "🔍 No more results.")
-	}
-	return r.api.SendMessage(ctx, chatID, "🔍 No local matches found.")
-}
-
-func formatSearchResults(results []search.Result, mode string, offset int, seq int64) (string, [][]telegram.InlineKeyboardButton) {
-	var b strings.Builder
-	noun := "results"
-	if len(results) == 1 {
-		noun = "result"
-	}
-	if offset > 0 {
-		fmt.Fprintf(&b, "🔍 Local search — %d %s (%s match) · page %d\n", len(results), noun, mode, offset/10+1)
-	} else {
-		fmt.Fprintf(&b, "🔍 Local search — %d %s (%s match)\n", len(results), noun, mode)
-	}
-	var keyboard [][]telegram.InlineKeyboardButton
-	for i, item := range results {
-		icon := "📝"
-		if item.Kind == "file" {
-			icon = "📄"
-		}
-		b.WriteString("\n")
-		num := offset + i + 1
-		if item.Page > 0 {
-			fmt.Fprintf(&b, "%d. %s %s · p.%d\n", num, icon, clip(item.Title, 44), item.Page)
-		} else {
-			fmt.Fprintf(&b, "%d. %s %s\n", num, icon, clip(item.Title, 44))
-		}
-		if s := strings.TrimSpace(cleanSnippet(item.Snippet)); s != "" {
-			fmt.Fprintf(&b, "   %s\n", clip(s, 160))
-		}
-		if item.Kind == "file" {
-			keyboard = append(keyboard, []telegram.InlineKeyboardButton{
-				{Text: fmt.Sprintf("👁 Preview %d", num), CallbackData: fmt.Sprintf("file:preview:%d", item.RefID)},
-				{Text: fmt.Sprintf("📤 Send %d", num), CallbackData: fmt.Sprintf("file:send:%d", item.RefID)},
-			})
-		}
-	}
-	var pageRow []telegram.InlineKeyboardButton
-	if offset > 0 {
-		pageRow = append(pageRow, telegram.InlineKeyboardButton{Text: "⬅ Prev", CallbackData: fmt.Sprintf("search:prev:%d", seq)})
-	}
-	if len(results) == 10 {
-		pageRow = append(pageRow, telegram.InlineKeyboardButton{Text: "Next ➡", CallbackData: fmt.Sprintf("search:next:%d", seq)})
-	}
-	if len(pageRow) > 0 {
-		keyboard = append(keyboard, pageRow)
-	}
-	return truncateRunes(b.String(), 3900), keyboard
+	answer, keyboard := searchui.Format(results, mode, offset, 10, seq)
+	_, err = r.api.SendHTML(ctx, chatID, answer, &keyboard)
+	return true, err
 }
 
 func (r *Router) handleSearchPage(ctx context.Context, q telegram.CallbackQuery, seq int64, delta int) error {
@@ -674,63 +449,8 @@ func (r *Router) handleSearchPage(ctx context.Context, q telegram.CallbackQuery,
 		r.searchMu.Unlock()
 		return r.api.AnswerCallback(ctx, q.ID, "No more results")
 	}
-	answer, keyboard := formatSearchResults(results, mode, state.offset, seq)
-	_ = r.api.EditMessageKeyboard(ctx, q.Message.Chat.ID, q.Message.MessageID, answer, telegram.InlineKeyboardMarkup{InlineKeyboard: keyboard})
-	return r.api.AnswerCallback(ctx, q.ID, "")
-}
-
-func (r *Router) handleMenu(ctx context.Context, q telegram.CallbackQuery, action string) error {
-	if q.Message == nil {
-		return r.api.AnswerCallback(ctx, q.ID, "Unavailable")
-	}
-	chatID, msgID := q.Message.Chat.ID, q.Message.MessageID
-	switch action {
-	case "home":
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, "🏠 Second Brain menu", menuKeyboard())
-	case "today":
-		body, err := r.todayAgenda(ctx)
-		if err != nil {
-			return r.api.AnswerCallback(ctx, q.ID, "Couldn't load today")
-		}
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, body, backToMenuKeyboard())
-	case "reminders":
-		body, err := r.reminders.ListReminders(ctx)
-		if err != nil {
-			return r.api.AnswerCallback(ctx, q.ID, "Couldn't load reminders")
-		}
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, body, backToMenuKeyboard())
-	case "tasks":
-		body, err := r.reminders.ListTasks(ctx)
-		if err != nil {
-			return r.api.AnswerCallback(ctx, q.ID, "Couldn't load tasks")
-		}
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, body, backToMenuKeyboard())
-	case "files":
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, "📂 Your files — choose a category:", filesCategoryKeyboard())
-	case "schedules":
-		if r.brain == nil {
-			_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, "Scheduled tasks are unavailable because the assistant is not configured.", backToMenuKeyboard())
-			break
-		}
-		body, err := r.brain.ListSchedules(ctx, chatID)
-		if err != nil {
-			return r.api.AnswerCallback(ctx, q.ID, "Couldn't load schedules")
-		}
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, body, backToMenuKeyboard())
-	case "status":
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, r.status(ctx), backToMenuKeyboard())
-	case "help":
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, helpText, menuKeyboard())
-	default:
-		return r.api.AnswerCallback(ctx, q.ID, "Unknown action")
-	}
-	return r.api.AnswerCallback(ctx, q.ID, "")
-}
-func shortName(name string) string {
-	if len([]rune(name)) > 20 {
-		return string([]rune(name)[:17]) + "…"
-	}
-	return name
+	answer, keyboard := searchui.Format(results, mode, state.offset, 10, seq)
+	return r.showResult(ctx, q, answer, keyboard, nil, "")
 }
 
 // spinnerFrames are the Braille spinner used for "live" placeholder
@@ -738,34 +458,29 @@ func shortName(name string) string {
 // placeholder on a timer is the way to show work in progress.
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// startSpinner edits messageID every 700 ms with a spinning frame until
-// stop is called. Call stop before editing the message to its final text,
-// so the final edit cannot be overwritten by a late frame. Safe to call
-// with messageID 0, in which case it is a no-op.
 func (r *Router) startSpinner(ctx context.Context, chatID, messageID int64, base string) func() {
 	if messageID == 0 {
 		return func() {}
 	}
-	done := make(chan struct{})
+	spinCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(700 * time.Millisecond)
+		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
-		i := 0
-		for {
+		for i := 0; ; i++ {
 			select {
-			case <-done:
+			case <-spinCtx.Done():
 				return
 			case <-ticker.C:
-				_ = r.api.EditMessageText(ctx, chatID, messageID, fmt.Sprintf("%s %s", base, spinnerFrames[i%len(spinnerFrames)]))
-				i++
+				_ = r.api.SendChatAction(spinCtx, chatID, "typing")
+				_ = r.api.EditMessageText(spinCtx, chatID, messageID, fmt.Sprintf("%s %s", base, spinnerFrames[i%len(spinnerFrames)]))
 			}
 		}
 	}()
 	return func() {
-		close(done)
+		cancel()
 		wg.Wait()
 	}
 }
@@ -794,7 +509,10 @@ func (r *Router) handleCallback(ctx context.Context, q telegram.CallbackQuery) e
 	}
 	parts := strings.Split(q.Data, ":")
 	if len(parts) == 2 && parts[0] == "menu" {
-		return r.handleMenu(ctx, q, parts[1])
+		return r.showView(ctx, q, parts[1], "")
+	}
+	if handled, err := r.handleFeatureCallback(ctx, q, parts); handled {
+		return err
 	}
 	if len(parts) == 3 && parts[0] == "search" && (parts[1] == "next" || parts[1] == "prev") {
 		seq, err := strconv.ParseInt(parts[2], 10, 64)
@@ -868,18 +586,25 @@ func (r *Router) handleCallback(ctx context.Context, q telegram.CallbackQuery) e
 		if q.Message == nil {
 			return r.api.AnswerCallback(ctx, q.ID, "File message is unavailable")
 		}
+		_ = r.api.AnswerCallback(ctx, q.ID, "📤 Sending…")
 		if err = r.fileService.SendToChat(ctx, id, q.Message.Chat.ID, r.cfg.TempDir, r.api); err != nil {
-			_ = r.api.SendMessage(ctx, q.Message.Chat.ID, "I couldn't retrieve that file.")
-			return r.api.AnswerCallback(ctx, q.ID, "File retrieval failed")
+			r.log.Error("file send failed", "file_id", id, "error", err)
+			return r.api.SendMessage(ctx, q.Message.Chat.ID, "I couldn't retrieve that file. It may have been deleted.")
 		}
-		return r.api.AnswerCallback(ctx, q.ID, "File sent")
+		return nil
 	}
-	if len(parts) == 3 && parts[0] == "file" && parts[1] == "preview" {
+	if len(parts) >= 3 && parts[0] == "file" && parts[1] == "preview" {
 		id, err := strconv.ParseInt(parts[2], 10, 64)
 		if err != nil {
 			return r.api.AnswerCallback(ctx, q.ID, "Invalid file")
 		}
-		return r.previewFile(ctx, q, id)
+		page := 1
+		if len(parts) > 3 {
+			if n, err := strconv.Atoi(parts[3]); err == nil && n > 0 {
+				page = n
+			}
+		}
+		return r.previewFile(ctx, q, id, page)
 	}
 	if parts[0] == "preview" && len(parts) >= 2 && parts[1] == "close" {
 		if q.Message != nil {
@@ -911,54 +636,59 @@ func (r *Router) handleCallback(ctx context.Context, q telegram.CallbackQuery) e
 		}
 		return r.api.AnswerCallback(ctx, q.ID, "File action complete")
 	}
-	if len(parts) != 3 || parts[0] != "reminder" {
+	if len(parts) < 3 || parts[0] != "reminder" {
 		return r.api.AnswerCallback(ctx, q.ID, "Unknown action")
 	}
+	return r.handleReminderButton(ctx, q, parts)
+}
+
+var snoozeDurations = map[string]time.Duration{"snooze10": 10 * time.Minute, "snooze60": time.Hour, "snoozeDay": 24 * time.Hour}
+
+func (r *Router) handleReminderButton(ctx context.Context, q telegram.CallbackQuery, parts []string) error {
 	id, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil {
 		return r.api.AnswerCallback(ctx, q.ID, "Invalid reminder")
 	}
-	body, due, _ := r.reminders.Get(ctx, id)
-	switch parts[1] {
-	case "done":
-		err = r.reminders.Done(ctx, id)
-	case "snooze10":
-		err = r.reminders.Snooze(ctx, id, 10*time.Minute)
-	case "snooze60":
-		err = r.reminders.Snooze(ctx, id, time.Hour)
-	case "snoozeDay":
-		err = r.reminders.Snooze(ctx, id, 24*time.Hour)
+	token := ""
+	if len(parts) > 3 {
+		token = parts[3]
+	}
+	body, _, err := r.reminders.Get(ctx, id)
+	if err != nil {
+		return r.api.AnswerCallback(ctx, q.ID, "That reminder no longer exists")
+	}
+	duration, snooze := snoozeDurations[parts[1]]
+	var until time.Time
+	switch {
+	case parts[1] == "done":
+		err = r.reminders.AckReminder(ctx, id, token)
+	case snooze:
+		until, err = r.reminders.SnoozeReminder(ctx, id, token, duration)
 	default:
 		return r.api.AnswerCallback(ctx, q.ID, "Unknown action")
+	}
+	if errors.Is(err, reminders.ErrNotFound) {
+		if q.Message != nil {
+			r.clearMessage(ctx, q.Message.Chat.ID, q.Message.MessageID, "☑️ Already handled\n"+body)
+		}
+		return r.api.AnswerCallback(ctx, q.ID, "Already handled")
 	}
 	if err != nil {
 		return err
 	}
-	if q.Message != nil {
-		chatID, msgID := q.Message.Chat.ID, q.Message.MessageID
-		switch parts[1] {
-		case "done":
-			r.clearMessage(ctx, chatID, msgID, fmt.Sprintf("✅ Done\n%s", body))
-		case "snooze10", "snooze60", "snoozeDay":
-			when := time.Now().Add(10 * time.Minute)
-			if parts[1] == "snooze60" {
-				when = time.Now().Add(time.Hour)
-			}
-			if parts[1] == "snoozeDay" {
-				when = time.Now().Add(24 * time.Hour)
-			}
-			// Keep buttons on a snoozed reminder so it can still be
-			// done or snoozed again, but rewrite the text so the tap
-			// is unmistakable.
-			kb := telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
-				{{Text: "✅ Done", CallbackData: fmt.Sprintf("reminder:done:%d", id)}, {Text: "⏰ Snooze 10 min", CallbackData: fmt.Sprintf("reminder:snooze10:%d", id)}},
-				{{Text: "⏰ Snooze 1 h", CallbackData: fmt.Sprintf("reminder:snooze60:%d", id)}, {Text: "⏰ Tomorrow", CallbackData: fmt.Sprintf("reminder:snoozeDay:%d", id)}},
-			}}
-			_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, fmt.Sprintf("⏰ Snoozed until %s\n%s", when.In(r.reminders.Location()).Format("Mon Jan 2 15:04"), body), kb)
-		}
-		_ = due
+	if q.Message == nil {
+		return r.api.AnswerCallback(ctx, q.ID, "Reminder updated")
 	}
-	return r.api.AnswerCallback(ctx, q.ID, "Reminder updated")
+	chatID, msgID := q.Message.Chat.ID, q.Message.MessageID
+	if !snooze {
+		r.clearMessage(ctx, chatID, msgID, "✅ Done\n"+body)
+		return r.api.AnswerCallback(ctx, q.ID, "✅ Done")
+	}
+	var fileID int64
+	_ = r.db.QueryRowContext(ctx, `SELECT COALESCE(file_id,0) FROM reminders WHERE id=?`, id).Scan(&fileID)
+	when := friendlyTime(until, time.Now().In(r.reminders.Location()))
+	keyboard := reminders.Keyboard(id, token, fileID)
+	return r.showResult(ctx, q, "💤 Snoozed until <b>"+when+"</b>\n"+esc(clip(body, 1000)), keyboard, nil, "Snoozed until "+when)
 }
 
 func (r *Router) createReminderFrom(ctx context.Context, chatID int64, input string, origin int64) error {
@@ -983,21 +713,21 @@ func (r *Router) createReminderFrom(ctx context.Context, chatID int64, input str
 	if err != nil {
 		return r.api.SendMessage(ctx, chatID, "Couldn't create reminder: "+err.Error())
 	}
-	message := fmt.Sprintf("⏰ Reminder #%d set for %s.", id, due.In(r.reminders.Location()).Format("Mon Jan 2, 15:04"))
+	message := fmt.Sprintf("⏰ <b>%s</b>\n%s", friendlyTime(due, time.Now().In(r.reminders.Location())), esc(clip(body, 500)))
+	if repeat != "" {
+		message += "\n🔁 " + esc(repeat)
+	}
 	if reminders.IsUrgent(body) {
 		critical = true
 	}
 	if critical {
-		message += "\n🚨 Critical alarm — ntfy at max priority (5), repeating every 5 min until you tap Done."
+		message += "\n🚨 Critical: repeats every 5 min for an hour, then every 15 min, until you tap Done."
 		if r.cfg.NtfyURL == "" || r.cfg.NtfyToken == "" {
-			message += " ntfy is not configured, so phone alarm repeats are unavailable."
-		} else {
-			message += "\n📱 For this to ring when silent: allow ntfy to bypass Do Not Disturb/Focus on your phone. A silent switch or a Focus that blocks ntfy cannot be overridden from the server."
+			message += "\n<i>Phone alarm (ntfy) isn't set up, so it will only ring in Telegram.</i>"
 		}
 	}
-	return r.api.SendMessage(ctx, chatID, message)
+	return r.say(ctx, chatID, message, []button{{Text: "↩️ Undo", CallbackData: fmt.Sprintf("undo:rem:%d", id)}, {Text: "⏰ All reminders", CallbackData: "menu:reminders"}})
 }
-
 func noteSource(origin int64) string {
 	if origin > 0 {
 		return "voice"
@@ -1032,7 +762,7 @@ func (r *Router) handleVoice(ctx context.Context, m *telegram.Message, inboxID i
 		} else {
 			_ = r.api.SendMessage(ctx, m.Chat.ID, "I couldn't download that voice note. Please try sending it again.")
 		}
-		return err
+		return fmt.Errorf("%w: %w", errReported, err)
 	}
 	defer os.Remove(path)
 	transcriber := stt.New(r.cfg.GroqAPIKey, r.cfg.STTModel, r.cfg.STTLanguage)
@@ -1048,7 +778,7 @@ func (r *Router) handleVoice(ctx context.Context, m *telegram.Message, inboxID i
 		} else {
 			_ = r.api.SendMessage(ctx, m.Chat.ID, message)
 		}
-		return err
+		return fmt.Errorf("%w: %w", errReported, err)
 	}
 	res, err := r.db.ExecContext(ctx, `INSERT INTO pending_transcripts(user_id,chat_id,text,created_at,status,origin_inbox_id) VALUES(?,?,?,?, 'processed',?)`, m.From.ID, m.Chat.ID, transcript, time.Now().UTC().Format(time.RFC3339Nano), inboxID)
 	if err != nil {
@@ -1058,15 +788,24 @@ func (r *Router) handleVoice(ctx context.Context, m *telegram.Message, inboxID i
 	if err != nil {
 		return err
 	}
-	kb := telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{{{Text: "Edit", CallbackData: fmt.Sprintf("voice:edit:%d", transcriptID)}, {Text: "Undo", CallbackData: fmt.Sprintf("voice:undo:%d", transcriptID)}}}}
+	kb := markup{InlineKeyboard: [][]button{{{Text: "✏️ Edit", CallbackData: fmt.Sprintf("voice:edit:%d", transcriptID)}, {Text: "↩️ Undo", CallbackData: fmt.Sprintf("voice:undo:%d", transcriptID)}}}}
+	heard := "🎙 <i>" + esc(truncateRunes(transcript, 3000)) + "</i>"
+	displayErr := errors.New("no placeholder")
 	if placeholderID > 0 {
-		if err := r.api.EditMessageKeyboard(ctx, m.Chat.ID, placeholderID, "Heard: "+transcript, kb); err != nil {
-			return err
-		}
-	} else if err := r.api.SendMessageWithKeyboard(ctx, m.Chat.ID, "Heard: "+transcript, kb); err != nil {
-		return err
+		displayErr = r.api.EditHTML(ctx, m.Chat.ID, placeholderID, heard, &kb)
 	}
-	return r.handleTextFromInbox(ctx, m, transcript, inboxID)
+	if displayErr != nil {
+		if _, err := r.api.SendHTML(ctx, m.Chat.ID, heard, &kb); err != nil {
+			r.log.Warn("transcript display failed", "error", err)
+		}
+	}
+	handleErr := r.handleTextFromInbox(ctx, m, transcript, inboxID)
+	var state string
+	_ = r.db.QueryRowContext(ctx, `SELECT status FROM pending_transcripts WHERE id=?`, transcriptID).Scan(&state)
+	if state == "undone" {
+		return errors.Join(handleErr, r.undoEffects(ctx, inboxID))
+	}
+	return handleErr
 }
 func (r *Router) handleFile(ctx context.Context, m *telegram.Message) error {
 	if r.fileService == nil {
@@ -1124,13 +863,9 @@ func (r *Router) handleFile(ctx context.Context, m *telegram.Message) error {
 		return r.api.SendMessage(ctx, m.Chat.ID, "I couldn't save that file to encrypted storage.")
 	}
 	if saved.Duplicate {
-		return r.api.SendMessage(ctx, m.Chat.ID, fmt.Sprintf("That file is already saved as #%d (%s).", saved.ID, saved.Name))
+		return r.say(ctx, m.Chat.ID, "📄 You already saved this as <b>"+esc(saved.Name)+"</b>.", []button{{Text: "📄 Open it", CallbackData: fmt.Sprintf("file:open:%d", saved.ID)}})
 	}
-	savedText := fmt.Sprintf("✅ Saved %s (%s). Indexing in background.", saved.Name, formatBytes(saved.Size))
-	if len(m.Photo) > 0 {
-		savedText += "\n📸 Photo received compressed — for sharper OCR, next time send it as a File."
-	}
-	messageID, err := r.api.SendMessageID(ctx, m.Chat.ID, savedText)
+	messageID, err := r.api.SendMessageID(ctx, m.Chat.ID, fmt.Sprintf("📥 Saved %s (%s)\nReading it now so you can search inside it…", saved.Name, formatBytes(saved.Size)))
 	if err != nil {
 		return err
 	}
@@ -1200,6 +935,14 @@ func (r *Router) undoEffects(ctx context.Context, origin int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	for _, table := range []string{"expenses", "list_items", "habits"} {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE origin_inbox_id=?`, origin); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE schedules SET status='cancelled' WHERE origin_inbox_id=? AND status IN ('scheduled','running')`, origin); err != nil {
+		return err
+	}
 	for _, table := range []string{"search_fts", "search_tri"} {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE kind='note' AND CAST(ref_id AS INTEGER) IN (SELECT id FROM notes WHERE origin_inbox_id=?)`, origin); err != nil {
 			return err
@@ -1219,97 +962,56 @@ func (r *Router) undoEffects(ctx context.Context, origin int64) error {
 	}
 	return tx.Commit()
 }
-func (r *Router) status(ctx context.Context) string {
-	var queue int
-	_ = r.db.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE status='pending'`).Scan(&queue)
-	var failed int
-	_ = r.db.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE status='failed'`).Scan(&failed)
-	var lastError string
-	_ = r.db.QueryRowContext(ctx, `SELECT error FROM jobs WHERE status='failed' ORDER BY finished_at DESC LIMIT 1`).Scan(&lastError)
-	if len(lastError) > 100 {
-		lastError = lastError[:100] + "…"
-	}
-	if lastError == "" {
-		lastError = "none"
-	}
-	var tokens int
-	_ = r.db.QueryRowContext(ctx, `SELECT COALESCE(sum(prompt_tokens+completion_tokens),0) FROM llm_usage WHERE day=?`, time.Now().In(r.reminders.Location()).Format("2006-01-02")).Scan(&tokens)
-	var upcoming string
-	_ = r.db.QueryRowContext(ctx, `SELECT body FROM reminders WHERE status IN ('scheduled','fired') ORDER BY due_at LIMIT 1`).Scan(&upcoming)
-	if upcoming == "" {
-		upcoming = "none"
-	}
-	return fmt.Sprintf("🤖 Second Brain\n──────────────\n⏱ Uptime: %s\n🧠 Available RAM: %s\n🔄 Available swap: %s\n💾 Disk: %s\n📥 Queued jobs: %d\n⚠️ Failed jobs: %d (latest: %s)\n💬 LLM tokens today: %d\n⏰ Next reminder: %s", time.Since(r.startedAt).Round(time.Second), readMem("MemAvailable"), readMem("SwapFree"), diskUsage(r.cfg.DataDir), queue, failed, lastError, tokens, upcoming)
-}
-
-func filesCategoryKeyboard() telegram.InlineKeyboardMarkup {
-	return telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{
-		{{Text: "📷 Photos", CallbackData: "files:cat:photo"}, {Text: "📄 Documents", CallbackData: "files:cat:document"}},
-		{{Text: "🎬 Videos", CallbackData: "files:cat:video"}, {Text: "💻 Code", CallbackData: "files:cat:code"}},
-		{{Text: "🗂 Other", CallbackData: "files:cat:other"}},
-	}}
-}
-
-var categoryTitles = map[string]string{"photo": "📷 Photos", "document": "📄 Documents", "video": "🎬 Videos", "code": "💻 Code", "other": "🗂 Other"}
-
 func (r *Router) handleFilesCallback(ctx context.Context, q telegram.CallbackQuery, parts []string) error {
-	if r.fileService == nil || q.Message == nil {
-		return r.api.AnswerCallback(ctx, q.ID, "Unavailable")
+	if r.fileService == nil {
+		return r.api.AnswerCallback(ctx, q.ID, "File storage is unavailable")
 	}
-	chatID, msgID := q.Message.Chat.ID, q.Message.MessageID
-	if len(parts) >= 2 && parts[1] == "home" {
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, "📂 Your files — choose a category:", filesCategoryKeyboard())
-		return r.api.AnswerCallback(ctx, q.ID, "")
+	if len(parts) >= 3 && parts[1] == "cat" {
+		offset := 0
+		if len(parts) > 3 {
+			offset, _ = strconv.Atoi(parts[3])
+		}
+		body, keyboard, err := r.filesView(ctx, parts[2], max(0, offset))
+		return r.showResult(ctx, q, body, keyboard, err, "")
 	}
-	if len(parts) == 3 && parts[1] == "cat" {
-		category := parts[2]
-		rows, err := r.fileService.List(ctx, category, 8)
-		if err != nil {
-			return r.api.AnswerCallback(ctx, q.ID, "Couldn't list files")
-		}
-		title := categoryTitles[category]
-		if title == "" {
-			title = "Files"
-		}
-		var b strings.Builder
-		if len(rows) == 0 {
-			fmt.Fprintf(&b, "%s\n\nNo files here yet.", title)
-		} else {
-			fmt.Fprintf(&b, "%s", title)
-			for i, f := range rows {
-				fmt.Fprintf(&b, "\n\n%d. %s\n   %s · %s", i+1, clip(f.Name, 44), formatBytes(f.Size), f.Status)
-			}
-		}
-		var kb [][]telegram.InlineKeyboardButton
-		for i, f := range rows {
-			kb = append(kb, []telegram.InlineKeyboardButton{
-				{Text: fmt.Sprintf("👁 Preview %d", i+1), CallbackData: fmt.Sprintf("file:preview:%d", f.ID)},
-				{Text: fmt.Sprintf("📤 Send %d", i+1), CallbackData: fmt.Sprintf("file:send:%d", f.ID)},
-			})
-		}
-		kb = append(kb, []telegram.InlineKeyboardButton{{Text: "⬅ Back", CallbackData: "files:home"}})
-		_ = r.api.EditMessageKeyboard(ctx, chatID, msgID, b.String(), telegram.InlineKeyboardMarkup{InlineKeyboard: kb})
-		return r.api.AnswerCallback(ctx, q.ID, "")
-	}
-	return r.api.AnswerCallback(ctx, q.ID, "Unknown action")
+	return r.showView(ctx, q, "files", "")
 }
 
-// MORE_ROUTER_HELPERS
-func (r *Router) previewFile(ctx context.Context, q telegram.CallbackQuery, id int64) error {
+func (r *Router) previewFile(ctx context.Context, q telegram.CallbackQuery, id int64, page int) error {
 	if r.fileService == nil || q.Message == nil {
 		return r.api.AnswerCallback(ctx, q.ID, "Unavailable")
 	}
-	path, cleanup, err := r.fileService.PreviewImage(ctx, id, r.cfg.TempDir)
+	_ = r.api.AnswerCallback(ctx, q.ID, "👁 Opening…")
+	path, cleanup, err := r.fileService.PreviewPage(ctx, id, page, r.cfg.TempDir)
 	if err != nil {
-		return r.api.AnswerCallback(ctx, q.ID, "No preview for this file")
+		r.log.Warn("preview failed", "file_id", id, "page", page, "error", err)
+		return r.say(ctx, q.Message.Chat.ID, "There's no preview for this file.", []button{{Text: "📤 Send the file", CallbackData: fmt.Sprintf("file:send:%d", id)}})
 	}
 	defer cleanup()
-	kb := telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{{{Text: "✕ Close", CallbackData: "preview:close"}}}}
-	if err := r.api.SendPhotoWithKeyboard(ctx, q.Message.Chat.ID, path, "", kb); err != nil {
-		r.log.Warn("preview send failed", "file_id", id, "error", err)
-		return r.api.AnswerCallback(ctx, q.ID, "Preview failed")
+	var name string
+	var pages int
+	_ = r.db.QueryRowContext(ctx, `SELECT name,COALESCE(pages,0) FROM files WHERE id=?`, id).Scan(&name, &pages)
+	caption := clip(name, 200)
+	var turn []button
+	if pages > 1 {
+		caption += fmt.Sprintf(" · page %d of %d", page, pages)
+		if page > 1 {
+			turn = append(turn, button{Text: "⬅ Page", CallbackData: fmt.Sprintf("file:preview:%d:%d", id, page-1)})
+		}
+		if page < pages {
+			turn = append(turn, button{Text: "Page ➡", CallbackData: fmt.Sprintf("file:preview:%d:%d", id, page+1)})
+		}
 	}
-	return r.api.AnswerCallback(ctx, q.ID, "")
+	var rows [][]button
+	if len(turn) > 0 {
+		rows = append(rows, turn)
+	}
+	rows = append(rows, []button{{Text: "📤 Send file", CallbackData: fmt.Sprintf("file:send:%d", id)}, {Text: "✕ Close", CallbackData: "preview:close"}})
+	if err := r.api.SendPhotoWithKeyboard(ctx, q.Message.Chat.ID, path, caption, markup{InlineKeyboard: rows}); err != nil {
+		r.log.Warn("preview send failed", "file_id", id, "error", err)
+		return r.say(ctx, q.Message.Chat.ID, "I couldn't show that preview.", []button{{Text: "📤 Send the file", CallbackData: fmt.Sprintf("file:send:%d", id)}})
+	}
+	return nil
 }
 
 func clip(s string, n int) string {
@@ -1322,8 +1024,6 @@ func clip(s string, n int) string {
 	}
 	return string(r[:n-1]) + "…"
 }
-
-func cleanSnippet(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // parseConvert detects a conversion request in an upload caption, e.g. "convert to pdf",
 // "covert this to pdf" (typo-tolerant), or a caption beginning "to pdf" / "as docx".
@@ -1363,6 +1063,11 @@ func (r *Router) handleConvert(ctx context.Context, chatID int64, srcPath, name,
 	if err := os.MkdirAll(r.cfg.TempDir, 0700); err != nil {
 		return err
 	}
+	dir, err := os.MkdirTemp(r.cfg.TempDir, "convert-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
 	switch target {
 	case "pdf":
 		if isPDF {
@@ -1371,8 +1076,7 @@ func (r *Router) handleConvert(ctx context.Context, chatID int64, srcPath, name,
 		if !isDocx {
 			return fmt.Errorf("I can only convert Word (.docx) files to PDF")
 		}
-		out := filepath.Join(r.cfg.TempDir, base+".pdf")
-		defer os.Remove(out)
+		out := filepath.Join(dir, "converted.pdf")
 		converted := false
 		if convert.GraphEnabled(r.cfg.MSGraphTokenFile) {
 			if err := convert.GraphDocxToPDF(ctx, r.cfg.MSGraphTokenFile, srcPath, out, filepath.Ext(name)); err != nil {
@@ -1382,7 +1086,7 @@ func (r *Router) handleConvert(ctx context.Context, chatID int64, srcPath, name,
 			}
 		}
 		if !converted {
-			if err := convert.DocxToPDF(srcPath, out); err != nil {
+			if err := convert.DocxToPDF(ctx, srcPath, out); err != nil {
 				return err
 			}
 		}
@@ -1394,9 +1098,8 @@ func (r *Router) handleConvert(ctx context.Context, chatID int64, srcPath, name,
 		if !isPDF {
 			return fmt.Errorf("I can only convert PDF files to Word (.docx)")
 		}
-		out := filepath.Join(r.cfg.TempDir, base+".docx")
-		defer os.Remove(out)
-		if err := convert.PDFToDocx(srcPath, out); err != nil {
+		out := filepath.Join(dir, "converted.docx")
+		if err := convert.PDFToDocx(ctx, srcPath, out); err != nil {
 			return err
 		}
 		return r.api.SendFile(ctx, chatID, out, base+".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")

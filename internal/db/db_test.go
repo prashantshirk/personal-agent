@@ -25,10 +25,10 @@ func TestMigrateCreatesSchemaAndIsIdempotent(t *testing.T) {
 	if err := database.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("schema version=%d, want 10", version)
+	if version != 11 {
+		t.Fatalf("schema version=%d, want 11", version)
 	}
-	for _, table := range []string{"chat_history", "schedules"} {
+	for _, table := range []string{"chat_history", "schedules", "expenses", "list_items", "habits", "habit_log", "file_ids"} {
 		var exists int
 		if err := database.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&exists); err != nil {
 			t.Fatal(err)

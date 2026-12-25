@@ -9,9 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
+
+const cutShortNotice = "\n\n✂️ This answer was cut short. Ask me to continue for the rest."
 
 type Message struct {
 	Role         string          `json:"role"`
@@ -59,11 +62,12 @@ type Client struct {
 }
 
 func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool) (Completion, error) {
-	completion, _, err := c.CompleteFrom(ctx, messages, tools, 0)
+	completion, _, err := c.CompleteFrom(ctx, messages, tools, 0, chatMaxTokens, false)
 	return completion, err
 }
 
-func (c *Client) CompleteFrom(ctx context.Context, messages []Message, tools []Tool, start int) (Completion, int, error) {
+func (c *Client) CompleteFrom(ctx context.Context, messages []Message, tools []Tool, start, maxTokens int, answerOnly bool) (Completion, int, error) {
+	var spent Completion
 	var failures []error
 	if start < 0 {
 		start = 0
@@ -75,15 +79,18 @@ func (c *Client) CompleteFrom(ctx context.Context, messages []Message, tools []T
 			continue
 		}
 
-		completion, err := c.completeWith(ctx, provider, messages, tools)
+		completion, err := c.completeWith(ctx, provider, messages, tools, maxTokens, answerOnly)
+		spent.PromptTokens += completion.PromptTokens
+		spent.CompletionTokens += completion.CompletionTokens
 		if err == nil {
 			if index > 0 {
 				slog.Info("LLM fallback provider succeeded", "provider", provider.Name, "model", provider.Model)
 			}
+			completion.PromptTokens, completion.CompletionTokens = spent.PromptTokens, spent.CompletionTokens
 			return completion, index, nil
 		}
 		if ctx.Err() != nil {
-			return Completion{}, index, ctx.Err()
+			return spent, index, ctx.Err()
 		}
 		slog.Warn("LLM provider failed; trying next provider", "provider", provider.Name, "model", provider.Model, "error", err)
 		failures = append(failures, fmt.Errorf("%s (%s): %w", provider.Name, provider.Model, err))
@@ -91,18 +98,38 @@ func (c *Client) CompleteFrom(ctx context.Context, messages []Message, tools []T
 	if len(failures) == 0 {
 		return Completion{}, start, errors.New("no LLM providers are configured")
 	}
-	return Completion{}, start, fmt.Errorf("all configured LLM providers failed: %w", errors.Join(failures...))
+	return spent, start, fmt.Errorf("all configured LLM providers failed: %w", errors.Join(failures...))
 }
 
-func (c *Client) completeWith(ctx context.Context, provider Provider, messages []Message, tools []Tool) (Completion, error) {
+func messagesFor(provider Provider, messages []Message) []Message {
+	if strings.Contains(provider.BaseURL, "generativelanguage.googleapis.com") {
+		return messages
+	}
+	clean := slices.Clone(messages)
+	for i := range clean {
+		clean[i].ExtraContent = nil
+		clean[i].ToolCalls = slices.Clone(clean[i].ToolCalls)
+		for j := range clean[i].ToolCalls {
+			clean[i].ToolCalls[j].ExtraContent = nil
+		}
+	}
+	return clean
+}
+
+func (c *Client) completeWith(ctx context.Context, provider Provider, messages []Message, tools []Tool, maxTokens int, answerOnly bool) (Completion, error) {
 	endpoint := strings.TrimRight(provider.BaseURL, "/")
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
-	body, err := json.Marshal(map[string]any{
-		"model": provider.Model, "messages": messages, "tools": tools,
-		"tool_choice": "auto", "max_tokens": 1200,
-	})
+	payload := map[string]any{"model": provider.Model, "messages": messagesFor(provider, messages), "max_tokens": maxTokens}
+	if len(tools) > 0 {
+		payload["tools"] = tools
+		payload["tool_choice"] = "auto"
+		if answerOnly {
+			payload["tool_choice"] = "none"
+		}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return Completion{}, err
 	}
@@ -134,7 +161,8 @@ func (c *Client) completeWith(ctx context.Context, provider Provider, messages [
 	}
 	var result struct {
 		Choices []struct {
-			Message Message `json:"message"`
+			Message      Message `json:"message"`
+			FinishReason string  `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
 			Prompt     int `json:"prompt_tokens"`
@@ -147,8 +175,19 @@ func (c *Client) completeWith(ctx context.Context, provider Provider, messages [
 	if len(result.Choices) == 0 {
 		return Completion{}, errors.New("LLM returned no choices")
 	}
+	choice := result.Choices[0]
+	if len(choice.Message.ToolCalls) == 0 {
+		cut := choice.FinishReason == "length"
+		afterTool := len(messages) > 0 && messages[len(messages)-1].Role == "tool"
+		if strings.TrimSpace(choice.Message.Content) == "" && (cut || answerOnly || !afterTool) {
+			return Completion{PromptTokens: result.Usage.Prompt, CompletionTokens: result.Usage.Completion}, fmt.Errorf("LLM returned an empty answer (finish reason %q)", choice.FinishReason)
+		}
+		if cut {
+			choice.Message.Content = strings.TrimSpace(choice.Message.Content) + cutShortNotice
+		}
+	}
 	return Completion{
-		Message:          result.Choices[0].Message,
+		Message:          choice.Message,
 		PromptTokens:     result.Usage.Prompt,
 		CompletionTokens: result.Usage.Completion,
 	}, nil

@@ -6,7 +6,7 @@ The encrypted backup object is stored in the private R2 bucket under `backups/`.
 2. Confirm the bot is stopped: `sudo systemctl is-active secondbrain` should print `inactive`.
 3. Choose the newest backup object key from the `backups` table before a full VM loss, or use the key printed by `/backup`. Never post the object key with credentials.
 4. Move the current database aside: `sudo -u secondbrain mv /var/lib/secondbrain/data/secondbrain.db /var/lib/secondbrain/data/secondbrain.db.pre-restore`. Also move any `secondbrain.db-wal` and `secondbrain.db-shm` files aside if they exist.
-5. Restore and verify into the expected database path: `sudo -u secondbrain /opt/secondbrain/secondbrain --restore 'backups/<object>.db.age' /var/lib/secondbrain/data/secondbrain.db`. The command decrypts with age, runs `PRAGMA integrity_check`, and refuses to overwrite an existing destination.
+5. Restore and verify into the expected database path: `sudo systemd-run --pipe --wait -p User=secondbrain -p Group=secondbrain -p EnvironmentFile=/etc/secondbrain/env /opt/secondbrain/secondbrain --restore 'backups/<object>.db.age' /var/lib/secondbrain/data/secondbrain.db`. The command decrypts with age, runs `PRAGMA integrity_check`, and refuses to overwrite an existing destination.
 6. Check ownership and permissions: `sudo chown secondbrain:secondbrain /var/lib/secondbrain/data/secondbrain.db && sudo chmod 600 /var/lib/secondbrain/data/secondbrain.db`.
 7. Start the bot: `sudo systemctl start secondbrain`.
 8. Verify startup and migrations: `sudo systemctl --no-pager --full status secondbrain` and `sudo journalctl -u secondbrain -n 100 --no-pager`.

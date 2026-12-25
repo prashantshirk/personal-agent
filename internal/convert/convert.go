@@ -3,6 +3,7 @@ package convert
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-pdf/fpdf"
 )
@@ -19,8 +21,30 @@ type docxImage struct {
 	data []byte
 }
 
-// DocxToPDF renders a .docx into a PDF: its text, then each embedded image on its own page.
-func DocxToPDF(src, dst string) error {
+const (
+	maxSourceBytes  = 50 << 20
+	maxImageBytes   = 60 << 20
+	convertDeadline = 2 * time.Minute
+)
+
+func checkSource(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Size() > maxSourceBytes {
+		return fmt.Errorf("that file is too large to convert (limit %d MB)", maxSourceBytes>>20)
+	}
+	return nil
+}
+
+func DocxToPDF(ctx context.Context, src, dst string) error {
+	if err := checkSource(src); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	text, images, err := docxContent(src)
 	if err != nil {
 		return err
@@ -54,9 +78,13 @@ func DocxToPDF(src, dst string) error {
 	return pdf.OutputFileAndClose(dst)
 }
 
-// PDFToDocx extracts PDF text (via pdftotext) and wraps it into a minimal .docx (text only).
-func PDFToDocx(src, dst string) error {
-	out, err := exec.Command("pdftotext", "-layout", src, "-").Output()
+func PDFToDocx(ctx context.Context, src, dst string) error {
+	if err := checkSource(src); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, convertDeadline)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "pdftotext", "-layout", "-nopgbrk", src, "-").Output()
 	if err != nil {
 		return fmt.Errorf("pdftotext: %w", err)
 	}
@@ -71,6 +99,7 @@ func docxContent(path string) (string, []docxImage, error) {
 	defer zr.Close()
 	var b strings.Builder
 	var images []docxImage
+	remaining := int64(maxImageBytes)
 	for _, f := range zr.File {
 		switch {
 		case f.Name == "word/document.xml" || strings.HasPrefix(f.Name, "word/header") || strings.HasPrefix(f.Name, "word/footer"):
@@ -98,10 +127,14 @@ func docxContent(path string) (string, []docxImage, error) {
 			if err != nil {
 				return "", nil, err
 			}
-			data, err := io.ReadAll(io.LimitReader(rc, 50<<20))
+			data, err := io.ReadAll(io.LimitReader(rc, remaining+1))
 			_ = rc.Close()
 			if err != nil {
 				return "", nil, err
+			}
+			remaining -= int64(len(data))
+			if remaining < 0 {
+				return "", nil, fmt.Errorf("that document has more than %d MB of images, too many to convert", maxImageBytes>>20)
 			}
 			images = append(images, docxImage{typ: typ, data: data})
 		}
@@ -139,7 +172,6 @@ func decodeDocxText(r io.Reader, b *strings.Builder) error {
 	}
 }
 
-// PLACEHOLDER_WRITEDOCX
 const contentTypesXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
 
@@ -179,13 +211,20 @@ func writeDocx(dst, text string) error {
 	return f.Close()
 }
 
+func stripControl(r rune) rune {
+	if r < 0x20 && r != '\t' || r == 0xFFFE || r == 0xFFFF {
+		return -1
+	}
+	return r
+}
+
 func documentXML(text string) string {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
 	b.WriteString(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`)
 	for _, line := range strings.Split(text, "\n") {
 		b.WriteString(`<w:p><w:r><w:t xml:space="preserve">`)
-		b.WriteString(xmlEscaper.Replace(line))
+		b.WriteString(xmlEscaper.Replace(strings.Map(stripControl, strings.ToValidUTF8(line, ""))))
 		b.WriteString(`</w:t></w:r></w:p>`)
 	}
 	b.WriteString(`</w:body></w:document>`)

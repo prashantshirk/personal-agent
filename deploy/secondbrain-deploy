@@ -17,6 +17,8 @@ if [[ ! -f "$incoming" || -L "$incoming" ]]; then
   exit 1
 fi
 
+systemctl start secondbrain-backup.service || { echo "Backup failed; not deploying." >&2; exit 1; }
+
 install -o root -g root -m 0755 "$incoming" "$staged"
 had_previous=0
 if [[ -x "$target" ]]; then
@@ -26,8 +28,9 @@ fi
 mv -f "$staged" "$target"
 
 if systemctl restart secondbrain; then
-  sleep 2
-  if systemctl is-active --quiet secondbrain; then
+  restarts=$(systemctl show secondbrain -p NRestarts --value)
+  sleep 15
+  if systemctl is-active --quiet secondbrain && [[ $(systemctl show secondbrain -p NRestarts --value) == "$restarts" ]]; then
     rm -f "$incoming"
     echo "Second Brain deployed and active. Previous binary: $previous"
     exit 0

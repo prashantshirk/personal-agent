@@ -1,7 +1,6 @@
 package files
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,8 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -77,12 +76,15 @@ func (s *Service) Save(ctx context.Context, path, name, mimeType, caption string
 		return Saved{}, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO files(created_at,name,mime,size,sha256,r2_key,encrypted,caption,tags,index_status) VALUES(?,?,?,?,?,?,1,?,?,'pending')`, time.Now().UTC().Format(time.RFC3339Nano), name, mimeType, size, digest, key, caption, caption)
+	res, err := tx.ExecContext(ctx, `INSERT INTO file_ids DEFAULT VALUES`)
 	if err != nil {
 		_ = s.storage.Delete(ctx, key)
 		return Saved{}, err
 	}
 	id, err := res.LastInsertId()
+	if err == nil {
+		_, err = tx.ExecContext(ctx, `INSERT INTO files(id,created_at,name,mime,size,sha256,r2_key,encrypted,caption,tags,index_status) VALUES(?,?,?,?,?,?,?,1,?,?,'pending')`, id, time.Now().UTC().Format(time.RFC3339Nano), name, mimeType, size, digest, key, caption, caption)
+	}
 	if err != nil {
 		_ = s.storage.Delete(ctx, key)
 		return Saved{}, err
@@ -133,12 +135,12 @@ func (s *Service) Recent(ctx context.Context) (string, error) {
 	}
 	return b.String(), nil
 }
+
 type FileRow struct {
-	ID, Size int64
+	ID, Size           int64
 	Name, Status, Mime string
 }
 
-// Category buckets a file for the /files browser.
 func Category(mime, name string) string {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch {
@@ -146,7 +148,7 @@ func Category(mime, name string) string {
 		return "photo"
 	case strings.HasPrefix(mime, "video/"):
 		return "video"
-	case mime == "application/pdf" || ext == ".pdf" || ext == ".docx" || ext == ".doc" || ext == ".txt" || ext == ".md" || strings.Contains(mime, "word") || strings.Contains(mime, "document"):
+	case mime == "application/pdf" || ext == ".pdf" || ext == ".docx" || ext == ".doc" || ext == ".txt" || ext == ".md" || ext == ".csv" || ext == ".xlsx" || ext == ".xls" || ext == ".pptx" || strings.Contains(mime, "word") || strings.Contains(mime, "document"):
 		return "document"
 	case ext == ".go" || ext == ".py" || ext == ".js" || ext == ".ts" || ext == ".java" || ext == ".c" || ext == ".cpp" || ext == ".rs" || ext == ".sh" || ext == ".json" || ext == ".html" || ext == ".css" || ext == ".yml" || ext == ".yaml":
 		return "code"
@@ -155,9 +157,12 @@ func Category(mime, name string) string {
 	}
 }
 
-// List returns recent files in a category (photo, document, video, code, other).
 func (s *Service) List(ctx context.Context, category string, limit int) ([]FileRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,COALESCE(mime,''),size,index_status FROM files ORDER BY created_at DESC`)
+	return s.ListPage(ctx, category, limit, 0)
+}
+
+func (s *Service) ListPage(ctx context.Context, category string, limit, offset int) ([]FileRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,COALESCE(mime,''),size,index_status FROM files ORDER BY created_at DESC,id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +174,10 @@ func (s *Service) List(ctx context.Context, category string, limit int) ([]FileR
 			return nil, err
 		}
 		if Category(r.Mime, r.Name) != category {
+			continue
+		}
+		if offset > 0 {
+			offset--
 			continue
 		}
 		out = append(out, r)
@@ -214,16 +223,14 @@ func (s *Service) Tag(ctx context.Context, id int64, tags string) error {
 		return err
 	}
 	rows.Close()
-	for _, table := range []string{"search_fts", "search_tri"} {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE kind='file' AND CAST(ref_id AS INTEGER)=?`, id); err != nil {
-			return err
-		}
+	if err = search.DeleteFile(ctx, tx, id); err != nil {
+		return err
 	}
 	if err = search.IndexFileMetadata(ctx, tx, id, name, caption, tags); err != nil {
 		return err
 	}
 	for _, p := range pages {
-		if err = search.IndexFilePage(ctx, tx, id, p.n, name, tags, p.body); err != nil {
+		if err = search.InsertFilePage(ctx, tx, id, p.n, name, tags, p.body); err != nil {
 			return err
 		}
 	}
@@ -250,88 +257,6 @@ func (s *Service) SendToChat(ctx context.Context, id, chatID int64, tempDir stri
 	}
 	return api.SendFile(ctx, chatID, path, name, mimeType)
 }
-// PreviewImage produces a small preview image for a file (first PDF page, the photo itself,
-// or the first embedded docx image). Returns the image path and a cleanup func the caller must run.
-func (s *Service) PreviewImage(ctx context.Context, id int64, tempDir string) (string, func(), error) {
-	var key, name, mimeType string
-	if err := s.db.QueryRowContext(ctx, `SELECT r2_key,name,COALESCE(mime,'') FROM files WHERE id=?`, id).Scan(&key, &name, &mimeType); err != nil {
-		return "", nil, err
-	}
-	if err := os.MkdirAll(tempDir, 0700); err != nil {
-		return "", nil, err
-	}
-	raw, err := os.CreateTemp(tempDir, "prev-raw-*")
-	if err != nil {
-		return "", nil, err
-	}
-	rawPath := raw.Name()
-	_ = raw.Close()
-	_ = os.Remove(rawPath)
-	if err := s.storage.DownloadDecrypted(ctx, key, rawPath); err != nil {
-		return "", nil, err
-	}
-	cleanupRaw := func() { _ = os.Remove(rawPath) }
-	ext := strings.ToLower(filepath.Ext(name))
-	switch {
-	case strings.HasPrefix(mimeType, "image/") || Category(mimeType, name) == "photo":
-		return rawPath, cleanupRaw, nil
-	case mimeType == "application/pdf" || ext == ".pdf":
-		defer cleanupRaw()
-		prefix := filepath.Join(tempDir, fmt.Sprintf("prev-%d", id))
-		out := prefix + ".png"
-		cmd := exec.CommandContext(ctx, "pdftoppm", "-f", "1", "-l", "1", "-singlefile", "-r", "150", "-png", "-gray", rawPath, prefix)
-		if combined, err := cmd.CombinedOutput(); err != nil {
-			return "", nil, fmt.Errorf("pdftoppm: %w (%s)", err, strings.TrimSpace(string(combined)))
-		}
-		return out, func() { _ = os.Remove(out) }, nil
-	case ext == ".docx" || strings.Contains(mimeType, "word") || strings.Contains(mimeType, "document"):
-		defer cleanupRaw()
-		img, err := extractFirstDocxImage(rawPath, tempDir, id)
-		if err != nil {
-			return "", nil, err
-		}
-		return img, func() { _ = os.Remove(img) }, nil
-	}
-	cleanupRaw()
-	return "", nil, fmt.Errorf("no preview available for this file type")
-}
-
-func extractFirstDocxImage(path, tempDir string, id int64) (string, error) {
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return "", err
-	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		if !strings.HasPrefix(f.Name, "word/media/") {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(f.Name))
-		if ext != ".png" && ext != ".jpg" && ext != ".jpeg" {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return "", err
-		}
-		out := filepath.Join(tempDir, fmt.Sprintf("prev-docx-%d%s", id, ext))
-		w, err := os.Create(out)
-		if err != nil {
-			_ = rc.Close()
-			return "", err
-		}
-		_, copyErr := io.Copy(w, io.LimitReader(rc, 50<<20))
-		_ = w.Close()
-		_ = rc.Close()
-		if copyErr != nil {
-			_ = os.Remove(out)
-			return "", copyErr
-		}
-		return out, nil
-	}
-	return "", fmt.Errorf("document has no embedded image to preview")
-}
-
 func (s *Service) RequestDelete(ctx context.Context, id int64) (int64, error) {
 	var name string
 	if err := s.db.QueryRowContext(ctx, `SELECT name FROM files WHERE id=?`, id).Scan(&name); err != nil {
@@ -356,38 +281,43 @@ func (s *Service) FinishDelete(ctx context.Context, actionID int64, confirm bool
 	if err = json.Unmarshal([]byte(payload), &value); err != nil {
 		return err
 	}
-	status := "rejected"
-	if confirm {
-		var key string
-		if err = s.db.QueryRowContext(ctx, `SELECT r2_key FROM files WHERE id=?`, value.FileID).Scan(&key); err != nil {
+	if !confirm {
+		_, err = s.db.ExecContext(ctx, `UPDATE pending_actions SET status='rejected' WHERE id=?`, actionID)
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var key string
+	if err = tx.QueryRowContext(ctx, `SELECT r2_key FROM files WHERE id=?`, value.FileID).Scan(&key); err != nil {
+		return err
+	}
+	if err = search.DeleteFile(ctx, tx, value.FileID); err != nil {
+		return err
+	}
+	for _, statement := range []string{
+		`DELETE FROM files WHERE id=?`,
+		`DELETE FROM jobs WHERE type='index_file' AND json_extract(payload,'$.file_id')=?`,
+		`UPDATE schedules SET status='cancelled' WHERE file_id=? AND status IN ('scheduled','running')`,
+		`UPDATE reminders SET status='cancelled' WHERE file_id=? AND status IN ('scheduled','fired')`,
+		`UPDATE pending_actions SET status='rejected' WHERE kind='delete_file' AND status='pending' AND json_extract(payload,'$.file_id')=?`,
+	} {
+		if _, err = tx.ExecContext(ctx, statement, value.FileID); err != nil {
 			return err
-		}
-		if err = s.storage.Delete(ctx, key); err != nil {
-			return err
-		}
-		tx, txErr := s.db.BeginTx(ctx, nil)
-		if txErr != nil {
-			return txErr
-		}
-		defer tx.Rollback()
-		for _, table := range []string{"search_fts", "search_tri"} {
-			if _, txErr = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE kind='file' AND CAST(ref_id AS INTEGER)=?`, value.FileID); txErr != nil {
-				return txErr
-			}
-		}
-		if _, txErr = tx.ExecContext(ctx, `DELETE FROM files WHERE id=?`, value.FileID); txErr != nil {
-			return txErr
-		}
-		if _, txErr = tx.ExecContext(ctx, `DELETE FROM jobs WHERE type='index_file' AND payload=?`, payload); txErr != nil {
-			return txErr
-		}
-		status = "confirmed"
-		if txErr = tx.Commit(); txErr != nil {
-			return txErr
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE pending_actions SET status=? WHERE id=?`, status, actionID)
-	return err
+	if _, err = tx.ExecContext(ctx, `UPDATE pending_actions SET status='confirmed' WHERE id=?`, actionID); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if err = s.storage.Delete(ctx, key); err != nil {
+		slog.Warn("deleted file left an orphaned stored object", "file_id", value.FileID, "error", err)
+	}
+	return nil
 }
 func safeName(name string) string {
 	name = filepath.Base(strings.TrimSpace(name))

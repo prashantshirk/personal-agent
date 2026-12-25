@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"secondbrain/internal/search"
+	"secondbrain/internal/searchui"
+	"secondbrain/internal/telegram"
 )
 
 func TestAllowedUser(t *testing.T) {
@@ -55,17 +57,21 @@ func TestFormatSearchResultsPagination(t *testing.T) {
 	for i := range results {
 		results[i] = search.Result{Kind: "note", RefID: int64(i + 1), Title: "note"}
 	}
-	_, kb := formatSearchResults(results, "and", 0, 7)
+	page := func(items []search.Result, offset int) [][]telegram.InlineKeyboardButton {
+		_, keyboard := searchui.Format(items, "and", offset, 10, 7)
+		return keyboard.InlineKeyboard
+	}
+	kb := page(results, 0)
 	if len(kb) == 0 || kb[len(kb)-1][0].CallbackData != "search:next:7" {
 		t.Fatalf("first page keyboard = %+v, want a Next button for seq 7", kb)
 	}
-	_, kb = formatSearchResults(results, "and", 10, 7)
+	kb = page(results, 10)
 	last := kb[len(kb)-1]
 	if len(last) != 2 || last[0].CallbackData != "search:prev:7" || last[1].CallbackData != "search:next:7" {
 		t.Fatalf("second page keyboard = %+v, want Prev and Next", kb)
 	}
 	short := results[:3]
-	_, kb = formatSearchResults(short, "and", 0, 7)
+	kb = page(short, 0)
 	for _, row := range kb {
 		for _, b := range row {
 			if strings.HasPrefix(b.CallbackData, "search:") {

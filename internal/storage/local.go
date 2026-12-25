@@ -132,7 +132,10 @@ func (s *Local) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	return os.Remove(p)
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func (s *Local) objectPath(key string) (string, error) {

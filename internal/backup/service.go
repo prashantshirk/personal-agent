@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,13 +115,15 @@ func (s *Service) Run(ctx context.Context) (string, error) {
 		return key, err
 	}
 	rows.Close()
+	var failures []error
 	for _, old := range expired {
 		if err = s.store.Delete(ctx, old); err != nil {
-			return key, fmt.Errorf("backup saved, but retention delete failed: %w", err)
+			failures = append(failures, fmt.Errorf("backup saved, but retention delete failed: %w", err))
+			continue
 		}
 		if _, err = s.db.ExecContext(ctx, `DELETE FROM backups WHERE object_key=?`, old); err != nil {
-			return key, err
+			failures = append(failures, err)
 		}
 	}
-	return key, nil
+	return key, errors.Join(failures...)
 }

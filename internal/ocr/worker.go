@@ -1,16 +1,13 @@
 package ocr
 
 import (
-	"archive/zip"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"encoding/xml"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -20,15 +17,23 @@ import (
 
 	"secondbrain/internal/config"
 	"secondbrain/internal/db"
+	"secondbrain/internal/files"
 	"secondbrain/internal/search"
 	"secondbrain/internal/storage"
 	"secondbrain/internal/telegram"
 )
 
-const jobInterval = time.Second
-const commandTimeout = 2 * time.Minute
+const (
+	jobInterval      = time.Second
+	maxAttempts      = 3
+	retryDelay       = 2 * time.Minute
+	maxRenderSide    = 3500
+	maxEmbeddedCount = 10
+	reindexMarker    = "reindex_v2"
+)
 
 var pageCountPattern = regexp.MustCompile(`(?m)^Pages:\s+(\d+)\s*$`)
+var errFileGone = errors.New("file was deleted")
 
 type Worker struct {
 	cfg     config.Config
@@ -37,25 +42,34 @@ type Worker struct {
 	api     *telegram.Client
 	chatID  int64
 	log     *slog.Logger
+	engine  *engine
 }
+
 type fileJob struct {
 	FileID int64 `json:"file_id"`
+	Bulk   bool  `json:"bulk"`
+}
+
+type indexedFile struct {
+	id, progressID                 int64
+	name, mime, key, caption, tags string
+	path, dir                      string
 }
 
 func NewWorker(cfg config.Config, database *db.DB, store storage.Store, api *telegram.Client, chatID int64, logger *slog.Logger) *Worker {
-	return &Worker{cfg: cfg, db: database, storage: store, api: api, chatID: chatID, log: logger}
+	return &Worker{cfg: cfg, db: database, storage: store, api: api, chatID: chatID, log: logger, engine: &engine{tempDir: cfg.TempDir, langs: cfg.OCRLangs, run: runCommand}}
 }
 
+func timestamp(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
+
 func (w *Worker) Run(ctx context.Context) {
-	if _, err := w.db.ExecContext(ctx, `UPDATE jobs SET status='pending',started_at=NULL WHERE status='running'`); err != nil {
-		w.log.Error("reset interrupted jobs failed", "error", err)
+	w.recover(ctx)
+	if err := w.reindexOnce(ctx); err != nil {
+		w.log.Error("one-time reindex failed", "error", err)
 	}
 	ticker := time.NewTicker(jobInterval)
 	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return
-		}
+	for ctx.Err() == nil {
 		w.runOne(ctx)
 		select {
 		case <-ctx.Done():
@@ -65,100 +79,154 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
+func (w *Worker) recover(ctx context.Context) {
+	for _, statement := range []string{
+		`UPDATE files SET index_status='failed' WHERE id IN (SELECT json_extract(payload,'$.file_id') FROM jobs WHERE type='index_file' AND status='running' AND attempts>=?)`,
+		`UPDATE jobs SET status='failed',error='stopped the service repeatedly' WHERE status='running' AND attempts>=?`,
+		`UPDATE jobs SET status='pending',started_at=NULL WHERE status='running' AND attempts<?`,
+	} {
+		if _, err := w.db.ExecContext(ctx, statement, maxAttempts); err != nil {
+			w.log.Error("reset interrupted jobs failed", "error", err)
+		}
+	}
+}
+
+func (w *Worker) reindexOnce(ctx context.Context) error {
+	var done int
+	if err := w.db.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE type=?`, reindexMarker).Scan(&done); err != nil || done > 0 {
+		return err
+	}
+	if err := search.Rekey(ctx, w.db.DB); err != nil {
+		return err
+	}
+	count, err := files.New(w.db, w.storage).Reindex(ctx)
+	if err != nil {
+		return err
+	}
+	w.log.Info("queued files for improved indexing", "count", count)
+	_, err = w.db.ExecContext(ctx, `INSERT INTO jobs(type,payload,status,created_at,finished_at) VALUES(?,'{}','done',?,?)`, reindexMarker, timestamp(time.Now()), timestamp(time.Now()))
+	return err
+}
+
 func (w *Worker) runOne(ctx context.Context) {
 	var id int64
+	var attempts int
 	var typ, payload string
-	err := w.db.QueryRowContext(ctx, `SELECT id,type,payload FROM jobs WHERE status='pending' ORDER BY id LIMIT 1`).Scan(&id, &typ, &payload)
-	if err == sql.ErrNoRows {
+	err := w.db.QueryRowContext(ctx, `SELECT id,type,payload,attempts FROM jobs WHERE status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY COALESCE(json_extract(payload,'$.bulk'),0),id LIMIT 1`, timestamp(time.Now())).Scan(&id, &typ, &payload, &attempts)
+	if err == sql.ErrNoRows || ctx.Err() != nil {
 		return
 	}
 	if err != nil {
 		w.log.Error("read next job failed", "error", err)
 		return
 	}
-	_, err = w.db.ExecContext(ctx, `UPDATE jobs SET status='running',attempts=attempts+1,started_at=? WHERE id=? AND status='pending'`, time.Now().UTC().Format(time.RFC3339Nano), id)
-	if err != nil {
+	attempts++
+	if _, err = w.db.ExecContext(ctx, `UPDATE jobs SET status='running',attempts=?,started_at=? WHERE id=? AND status='pending'`, attempts, timestamp(time.Now()), id); err != nil {
 		w.log.Error("claim job failed", "job_id", id, "error", err)
 		return
 	}
-	if typ != "index_file" {
-		w.finishJob(ctx, id, fmt.Errorf("unsupported job type %q", typ))
-		return
-	}
 	var job fileJob
-	if err = json.Unmarshal([]byte(payload), &job); err != nil {
-		w.finishJob(ctx, id, err)
-		return
+	if typ != "index_file" {
+		err, attempts = fmt.Errorf("unsupported job type %q", typ), maxAttempts
+	} else if err = json.Unmarshal([]byte(payload), &job); err != nil {
+		attempts = maxAttempts
+	} else {
+		err = w.indexFile(ctx, job.FileID)
 	}
-	if err = w.indexFile(ctx, job.FileID); err != nil {
-		w.finishJob(ctx, id, err)
-		return
-	}
-	_, err = w.db.ExecContext(ctx, `UPDATE jobs SET status='done',finished_at=?,error=NULL WHERE id=?`, time.Now().UTC().Format(time.RFC3339Nano), id)
-	if err != nil {
-		w.log.Error("finish job failed", "job_id", id, "error", err)
-	}
+	w.finish(ctx, id, attempts, job, err)
 }
 
-func (w *Worker) finishJob(ctx context.Context, id int64, err error) {
-	_, _ = w.db.ExecContext(ctx, `UPDATE jobs SET status='failed',error=?,finished_at=? WHERE id=?`, err.Error(), time.Now().UTC().Format(time.RFC3339Nano), id)
-	w.log.Error("background job failed", "job_id", id, "error", err)
+func (w *Worker) finish(ctx context.Context, id int64, attempts int, job fileJob, jobErr error) {
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	exec := func(statement string, args ...any) {
+		if _, err := w.db.ExecContext(save, statement, args...); err != nil {
+			w.log.Error("update job failed", "job_id", id, "error", err)
+		}
+	}
+	now := time.Now()
+	switch {
+	case jobErr == nil || errors.Is(jobErr, errFileGone):
+		exec(`UPDATE jobs SET status='done',finished_at=?,error=NULL WHERE id=?`, timestamp(now), id)
+	case ctx.Err() != nil:
+		exec(`UPDATE jobs SET status='pending',attempts=?,started_at=NULL WHERE id=?`, attempts-1, id)
+	case attempts < maxAttempts:
+		w.log.Warn("background job will retry", "job_id", id, "attempt", attempts, "error", jobErr)
+		exec(`UPDATE jobs SET status='pending',error=?,started_at=NULL,next_attempt_at=? WHERE id=?`, jobErr.Error(), timestamp(now.Add(time.Duration(attempts)*retryDelay)), id)
+	default:
+		w.log.Error("background job failed", "job_id", id, "error", jobErr)
+		exec(`UPDATE jobs SET status='failed',error=?,finished_at=? WHERE id=?`, jobErr.Error(), timestamp(now), id)
+		exec(`UPDATE files SET index_status='failed' WHERE id=?`, job.FileID)
+		var name string
+		var progressID int64
+		if err := w.db.QueryRowContext(save, `SELECT name,COALESCE(progress_message_id,0) FROM files WHERE id=?`, job.FileID).Scan(&name, &progressID); err == nil {
+			w.progress(progressID, fmt.Sprintf("⚠️ Saved %s, but I couldn't read its text after %d tries. You can still find it by name.", name, attempts))
+		}
+	}
 }
 
 func (w *Worker) indexFile(ctx context.Context, id int64) error {
-	var name, mimeType, key, caption, tags string
-	var progressID int64
-	if err := w.db.QueryRowContext(ctx, `SELECT name,COALESCE(mime,''),r2_key,COALESCE(caption,''),COALESCE(tags,''),COALESCE(progress_message_id,0) FROM files WHERE id=?`, id).Scan(&name, &mimeType, &key, &caption, &tags, &progressID); err != nil {
+	f := indexedFile{id: id}
+	err := w.db.QueryRowContext(ctx, `SELECT name,COALESCE(mime,''),r2_key,COALESCE(caption,''),COALESCE(tags,''),COALESCE(progress_message_id,0) FROM files WHERE id=?`, id).Scan(&f.name, &f.mime, &f.key, &f.caption, &f.tags, &f.progressID)
+	if err == sql.ErrNoRows {
+		return errFileGone
+	}
+	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(mimeType, "video/") {
-		_, err := w.db.ExecContext(ctx, `UPDATE files SET index_status='skipped',pages=0,ocr_pages=0 WHERE id=?`, id)
-		if err == nil {
-			w.progress(progressID, fmt.Sprintf("Saved %s. Video indexing is skipped; it can be found by name, caption, tags and date.", name))
-		}
-		return err
+	extension := strings.ToLower(filepath.Ext(f.name))
+	var index func(context.Context, *indexedFile) error
+	switch {
+	case strings.HasPrefix(f.mime, "video/"):
+		return w.skip(ctx, &f, "Video text is not read; find it by name, caption, tags or date.")
+	case f.mime == "application/pdf" || extension == ".pdf":
+		index = w.indexPDF
+	case strings.HasPrefix(f.mime, "image/"):
+		index = w.indexImage
+	case extension == ".docx" || extension == ".xlsx" || extension == ".pptx" || strings.HasPrefix(f.mime, "application/vnd.openxmlformats-officedocument."):
+		index = w.indexOffice
+	case isText(f.mime, extension):
+		index = w.indexText
+	default:
+		return w.skip(ctx, &f, "I can't read text inside this file type; find it by name, caption or tags.")
 	}
 	if err := os.MkdirAll(w.cfg.TempDir, 0700); err != nil {
 		return err
 	}
-	local, err := os.CreateTemp(w.cfg.TempDir, "index-*")
-	if err != nil {
+	if f.dir, err = os.MkdirTemp(w.cfg.TempDir, "index-*"); err != nil {
 		return err
 	}
-	localPath := local.Name()
-	_ = local.Close()
-	_ = os.Remove(localPath)
-	defer os.Remove(localPath)
-	if err = w.storage.DownloadDecrypted(ctx, key, localPath); err != nil {
+	defer os.RemoveAll(f.dir)
+	f.path = filepath.Join(f.dir, "source")
+	if err := w.storage.DownloadDecrypted(ctx, f.key, f.path); err != nil {
 		return err
 	}
-	_, _ = w.db.ExecContext(ctx, `UPDATE files SET index_status='running' WHERE id=?`, id)
-	switch {
-	case mimeType == "application/pdf" || strings.EqualFold(filepath.Ext(name), ".pdf"):
-		err = w.indexPDF(ctx, id, name, caption, tags, localPath, progressID)
-	case strings.HasPrefix(mimeType, "image/"):
-		err = w.indexImage(ctx, id, name, caption, tags, localPath, progressID)
-	case mimeType == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || strings.EqualFold(filepath.Ext(name), ".docx"):
-		err = w.indexDocx(ctx, id, name, caption, tags, localPath, progressID)
-	default:
-		_, err = w.db.ExecContext(ctx, `UPDATE files SET index_status='skipped',pages=0,ocr_pages=0 WHERE id=?`, id)
-		if err == nil {
-			w.progress(progressID, fmt.Sprintf("Saved %s. This file type is stored but not OCR-indexed.", name))
-		}
+	if _, err := w.db.ExecContext(ctx, `UPDATE files SET index_status='running' WHERE id=?`, id); err != nil {
 		return err
 	}
-	if err != nil {
-		_, _ = w.db.ExecContext(ctx, `UPDATE files SET index_status='failed' WHERE id=?`, id)
-		w.progress(progressID, fmt.Sprintf("Indexing failed for %s.", name))
-		return err
-	}
-	return nil
+	return index(ctx, &f)
 }
 
-func (w *Worker) indexPDF(ctx context.Context, id int64, name, caption, tags, path string, progressID int64) error {
-	info, err := runCommand(ctx, commandTimeout, "pdfinfo", path)
+func (w *Worker) skip(ctx context.Context, f *indexedFile, reason string) error {
+	_, err := w.db.ExecContext(ctx, `UPDATE files SET index_status='skipped',pages=0,ocr_pages=0 WHERE id=?`, f.id)
+	if err == nil {
+		w.progress(f.progressID, fmt.Sprintf("✅ Saved %s. %s", f.name, reason))
+	}
+	return err
+}
+
+func (w *Worker) complete(ctx context.Context, f *indexedFile, pages int, message string) error {
+	_, err := w.db.ExecContext(ctx, `UPDATE files SET index_status='done',pages=?,ocr_pages=(SELECT count(*) FROM file_pages WHERE file_id=files.id AND source IN ('ocr','ocr+text')) WHERE id=?`, pages, f.id)
+	if err == nil {
+		w.progress(f.progressID, message)
+	}
+	return err
+}
+
+func (w *Worker) indexPDF(ctx context.Context, f *indexedFile) error {
+	info, err := runCommand(ctx, "pdfinfo", f.path)
 	if err != nil {
-		return fmt.Errorf("pdfinfo failed: %w", err)
+		return err
 	}
 	matches := pageCountPattern.FindSubmatch(info)
 	if len(matches) != 2 {
@@ -170,73 +238,111 @@ func (w *Worker) indexPDF(ctx context.Context, id int64, name, caption, tags, pa
 	}
 	imagePages := map[int]bool{}
 	if w.cfg.OCRImagePages {
-		imagePages, err = w.findImagePages(ctx, path)
-		if err != nil {
-			w.log.Warn("pdfimages page discovery failed", "file_id", id, "error", err)
+		if imagePages, err = w.findImagePages(ctx, f.path); err != nil {
+			w.log.Warn("pdfimages page discovery failed", "file_id", f.id, "error", err)
 		}
 	}
-	ocrCount := 0
+	unreadable := 0
 	for page := 1; page <= pages; page++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		var exists int
-		if e := w.db.QueryRowContext(ctx, `SELECT count(*) FROM file_pages WHERE file_id=? AND page=?`, id, page).Scan(&exists); e != nil {
-			return e
+		if err := w.db.QueryRowContext(ctx, `SELECT count(*) FROM file_pages WHERE file_id=? AND page=?`, f.id, page).Scan(&exists); err != nil {
+			return err
 		}
 		if exists > 0 {
 			continue
 		}
-		pageCtx, cancel := context.WithTimeout(ctx, commandTimeout)
-		text, e := runCommand(pageCtx, commandTimeout, "pdftotext", "-f", strconv.Itoa(page), "-l", strconv.Itoa(page), "-layout", path, "-")
-		cancel()
-		if e != nil {
-			return fmt.Errorf("extract page %d text: %w", page, e)
+		body, source, pageErr := w.readPDFPage(ctx, f, page, imagePages[page])
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		body := string(text)
-		source := "text"
-		if utf8.RuneCountInString(strings.TrimSpace(body)) < w.cfg.OCRMinTextChars {
-			ocr, e := w.ocrPDFPage(ctx, path, page, id)
-			if e != nil {
-				return fmt.Errorf("OCR page %d: %w", page, e)
-			}
-			body = strings.TrimSpace(body + "\n" + ocr)
-			source = "ocr"
-			ocrCount++
-		}
-		if imagePages[page] {
-			embedded, e := w.ocrEmbeddedImages(ctx, path, page, id)
-			if e != nil {
-				w.log.Warn("embedded image OCR failed", "file_id", id, "page", page, "error", e)
-			} else if strings.TrimSpace(embedded) != "" {
-				body = strings.TrimSpace(body + "\n" + embedded)
-				if source == "text" {
-					source = "ocr+text"
-				}
-				ocrCount++
+		if pageErr != nil {
+			w.log.Warn("PDF page could not be fully read", "file_id", f.id, "page", page, "error", pageErr)
+			unreadable++
+			if unreadable == pages {
+				return pageErr
 			}
 		}
-		if e = w.storePage(ctx, id, page, name, tags, source, body); e != nil {
-			return e
+		if pageErr == nil || body != "" {
+			if err := w.storePage(ctx, f, page, source, body); err != nil {
+				return err
+			}
 		}
-		if page%5 == 0 || page == pages {
-			w.progress(progressID, fmt.Sprintf("Indexing %s %s — %d/%d pages", name, progressBar(page, pages), page, pages))
+		if page%5 == 0 && page < pages {
+			w.progress(f.progressID, fmt.Sprintf("📖 Reading %s\n%s · page %d of %d", f.name, progressBar(page, pages), page, pages))
 		}
 	}
-	var ocrPages int
-	if err := w.db.QueryRowContext(ctx, `SELECT count(*) FROM file_pages WHERE file_id=? AND source IN ('ocr','ocr+text')`, id).Scan(&ocrPages); err != nil {
-		return err
+	message := fmt.Sprintf("✅ %s is searchable: %d pages.", f.name, pages)
+	if unreadable > 0 {
+		message += fmt.Sprintf(" %d could not be read.", unreadable)
 	}
-	_, err = w.db.ExecContext(ctx, `UPDATE files SET index_status='done',pages=?,ocr_pages=? WHERE id=?`, pages, ocrPages, id)
-	if err == nil {
-		w.progress(progressID, fmt.Sprintf("✅ Indexed %s: %d pages, %d OCR'd.", name, pages, ocrPages))
-	}
-	_ = ocrCount
-	return err
+	return w.complete(ctx, f, pages, message)
 }
 
-// progressBar renders a small text progress bar for edited progress
-// messages, e.g. "▓▓▓▓░░░░ 40%". Telegram has no native progress bar.
+func (w *Worker) readPDFPage(ctx context.Context, f *indexedFile, page int, hasImages bool) (string, string, error) {
+	number := strconv.Itoa(page)
+	text, textErr := runCommand(ctx, "pdftotext", "-f", number, "-l", number, "-layout", "-nopgbrk", f.path, "-")
+	body := strings.TrimSpace(string(text))
+	unusable := garbled(body)
+	if unusable || utf8.RuneCountInString(body) < w.cfg.OCRMinTextChars {
+		result, err := w.ocrPDFPage(ctx, f, number)
+		if err != nil {
+			return body, "text", errors.Join(textErr, err)
+		}
+		if unusable {
+			body = ""
+		}
+		return strings.TrimSpace(body + "\n" + result.Text), "ocr", nil
+	}
+	if !hasImages {
+		return body, "text", nil
+	}
+	embedded, err := w.ocrEmbeddedImages(ctx, f, number)
+	if err != nil {
+		w.log.Warn("embedded image OCR failed", "file_id", f.id, "page", page, "error", err)
+	}
+	if embedded == "" {
+		return body, "text", nil
+	}
+	return body + "\n" + embedded, "ocr+text", nil
+}
+
+func (w *Worker) ocrPDFPage(ctx context.Context, f *indexedFile, number string) (ocrResult, error) {
+	prefix := filepath.Join(f.dir, "page")
+	image := prefix + ".png"
+	defer os.Remove(image)
+	side := strconv.Itoa(min(w.cfg.OCRDPI*12, maxRenderSide))
+	if _, err := runCommand(ctx, "pdftoppm", "-f", number, "-l", number, "-singlefile", "-scale-to", side, "-png", "-gray", f.path, prefix); err != nil {
+		return ocrResult{}, err
+	}
+	return w.engine.recognize(ctx, image)
+}
+
+func (w *Worker) ocrEmbeddedImages(ctx context.Context, f *indexedFile, number string) (string, error) {
+	dir, err := os.MkdirTemp(f.dir, "images-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	if _, err := runCommand(ctx, "pdfimages", "-f", number, "-l", number, "-png", f.path, filepath.Join(dir, "img")); err != nil {
+		return "", err
+	}
+	images, err := filepath.Glob(filepath.Join(dir, "*.png"))
+	if err != nil {
+		return "", err
+	}
+	var texts []string
+	var failures []error
+	for _, image := range images[:min(len(images), maxEmbeddedCount)] {
+		result, err := w.engine.recognize(ctx, image)
+		if err != nil {
+			failures = append(failures, err)
+		} else if result.Text != "" {
+			texts = append(texts, result.Text)
+		}
+	}
+	return strings.Join(texts, "\n"), errors.Join(failures...)
+}
+
 func progressBar(done, total int) string {
 	if total <= 0 {
 		return ""
@@ -246,254 +352,145 @@ func progressBar(done, total int) string {
 	return fmt.Sprintf("%s%s %d%%", strings.Repeat("▓", filled), strings.Repeat("░", 10-filled), pct)
 }
 
-func (w *Worker) indexImage(ctx context.Context, id int64, name, caption, tags, path string, progressID int64) error {
-	text, err := w.bestOCR(ctx, path)
+func (w *Worker) indexImage(ctx context.Context, f *indexedFile) error {
+	result, err := w.engine.recognize(ctx, f.path)
 	if err != nil {
 		return err
 	}
-	body := strings.TrimSpace(caption + "\n" + text)
-	if err = w.storePage(ctx, id, 1, name, tags, "ocr", body); err != nil {
+	if err := w.storePage(ctx, f, 1, "ocr", strings.TrimSpace(f.caption+"\n"+result.Text)); err != nil {
 		return err
 	}
-	_, err = w.db.ExecContext(ctx, `UPDATE files SET index_status='done',pages=1,ocr_pages=1 WHERE id=?`, id)
-	if err == nil {
-		if strings.TrimSpace(text) == "" {
-			w.progress(progressID, fmt.Sprintf("Indexed %s: OCR found no readable text. For sharper text, send the image as a File (not a Photo) — Telegram compresses photos.", name))
-		} else {
-			w.progress(progressID, fmt.Sprintf("✅ Indexed %s: 1 image OCR'd.", name))
+	message := fmt.Sprintf("✅ Saved %s, but I found no readable text in it. For small text, send it as a File, because Telegram compresses photos.", f.name)
+	if result.Text != "" {
+		message = fmt.Sprintf("✅ %s is searchable. I read %d words:\n\n%s", f.name, result.Words, preview(result.Text))
+		if result.Confidence < 60 {
+			message += "\n\n⚠️ Some of this may be wrong. A sharper picture sent as a File will read better."
 		}
 	}
-	return err
+	return w.complete(ctx, f, 1, message)
 }
 
-func (w *Worker) indexDocx(ctx context.Context, id int64, name, caption, tags, path string, progressID int64) error {
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return fmt.Errorf("open docx: %w", err)
+func preview(text string) string {
+	runes := []rune(strings.Join(strings.Fields(text), " "))
+	if len(runes) <= 220 {
+		return string(runes)
 	}
-	defer zr.Close()
-	var textB strings.Builder
-	var media []*zip.File
-	for _, f := range zr.File {
-		switch {
-		case f.Name == "word/document.xml" || strings.HasPrefix(f.Name, "word/header") || strings.HasPrefix(f.Name, "word/footer"):
-			rc, e := f.Open()
-			if e != nil {
-				return e
-			}
-			e = decodeDocxPart(rc, &textB)
-			_ = rc.Close()
-			if e != nil {
-				return e
-			}
-		case strings.HasPrefix(f.Name, "word/media/"):
-			switch strings.ToLower(filepath.Ext(f.Name)) {
-			case ".png", ".jpg", ".jpeg":
-				media = append(media, f)
-			}
-		}
-	}
-	page, ocrPages := 0, 0
-	if wordText := strings.TrimSpace(textB.String()); wordText != "" || strings.TrimSpace(caption) != "" {
-		page++
-		if e := w.storePage(ctx, id, page, name, tags, "text", strings.TrimSpace(caption+"\n"+wordText)); e != nil {
-			return e
-		}
-	}
-	for i, f := range media {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		txt, e := w.ocrZipImage(ctx, f, id, i)
-		if e != nil {
-			w.log.Warn("docx image OCR failed", "file_id", id, "entry", f.Name, "error", e)
-			continue
-		}
-		if strings.TrimSpace(txt) == "" {
-			continue
-		}
-		page++
-		ocrPages++
-		if e := w.storePage(ctx, id, page, name, tags, "ocr", strings.TrimSpace(txt)); e != nil {
-			return e
-		}
-		if page%3 == 0 {
-			w.progress(progressID, fmt.Sprintf("Indexing %s: %d sections", name, page))
-		}
-	}
-	if page == 0 {
-		page = 1
-		if e := w.storePage(ctx, id, 1, name, tags, "text", strings.TrimSpace(caption)); e != nil {
-			return e
-		}
-	}
-	_, err = w.db.ExecContext(ctx, `UPDATE files SET index_status='done',pages=?,ocr_pages=? WHERE id=?`, page, ocrPages, id)
-	if err == nil {
-		w.progress(progressID, fmt.Sprintf("Indexed %s: %d sections, %d OCR'd.", name, page, ocrPages))
-	}
-	return err
+	return string(runes[:219]) + "…"
 }
 
-// ocrZipImage extracts one embedded image from the docx archive and OCRs it, one at a time to keep memory bounded.
-func (w *Worker) ocrZipImage(ctx context.Context, f *zip.File, id int64, idx int) (string, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return "", err
-	}
-	defer rc.Close()
-	tmp := filepath.Join(w.cfg.TempDir, fmt.Sprintf("sb-docx-%d-%d%s", id, idx, strings.ToLower(filepath.Ext(f.Name))))
-	out, err := os.Create(tmp)
-	if err != nil {
-		return "", err
-	}
-	_, copyErr := io.Copy(out, io.LimitReader(rc, 50<<20))
-	closeErr := out.Close()
-	defer os.Remove(tmp)
-	if copyErr != nil {
-		return "", copyErr
-	}
-	if closeErr != nil {
-		return "", closeErr
-	}
-	return w.runTesseract(ctx, tmp)
-}
-
-func decodeDocxPart(r io.Reader, b *strings.Builder) error {
-	dec := xml.NewDecoder(r)
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			switch t.Name.Local {
-			case "t":
-				var s string
-				if err := dec.DecodeElement(&s, &t); err != nil {
-					return err
-				}
-				b.WriteString(s)
-			case "tab":
-				b.WriteByte('\t')
-			}
-		case xml.EndElement:
-			switch t.Name.Local {
-			case "p", "br", "cr":
-				b.WriteByte('\n')
-			}
-		}
-	}
-}
-
-func (w *Worker) storePage(ctx context.Context, id int64, page int, title, tags, source, body string) error {
+func (w *Worker) clearPages(ctx context.Context, id int64) error {
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO file_pages(file_id,page,source,body) VALUES(?,?,?,?) ON CONFLICT(file_id,page) DO UPDATE SET source=excluded.source,body=excluded.body`, id, page, source, body); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM file_pages WHERE file_id=?`, id); err != nil {
 		return err
 	}
-	if err = search.IndexFilePage(ctx, tx, id, page, title, tags, body); err != nil {
+	if err := search.DeleteFilePages(ctx, tx, id); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (w *Worker) ocrPDFPage(ctx context.Context, pdf string, page int, id int64) (string, error) {
-	prefix := filepath.Join(w.cfg.TempDir, fmt.Sprintf("sb-%d-%d", id, page))
-	image := prefix + ".png"
+func (w *Worker) storePages(ctx context.Context, f *indexedFile, pages []string) error {
+	if err := w.clearPages(ctx, f.id); err != nil {
+		return err
+	}
+	for i, body := range pages {
+		if err := w.storePage(ctx, f, i+1, "text", body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Worker) indexText(ctx context.Context, f *indexedFile) error {
+	extension := strings.ToLower(filepath.Ext(f.name))
+	text, err := readTextFile(f.path, extension == ".html" || extension == ".htm" || f.mime == "text/html")
+	if err != nil {
+		return err
+	}
+	pages := splitPages(f.caption + "\n" + text)
+	if err := w.storePages(ctx, f, pages); err != nil {
+		return err
+	}
+	return w.complete(ctx, f, len(pages), fmt.Sprintf("✅ %s is searchable.", f.name))
+}
+
+func (w *Worker) indexOffice(ctx context.Context, f *indexedFile) error {
+	document, err := openOffice(f.path)
+	if err != nil {
+		return err
+	}
+	defer document.archive.Close()
+	pages := document.pages
+	if f.caption != "" {
+		pages = append([]string{f.caption}, pages...)
+	}
+	if err := w.storePages(ctx, f, pages); err != nil {
+		return err
+	}
+	count, pictures := len(pages), 0
+	for i, media := range document.media {
+		text, err := w.ocrMedia(ctx, func() (string, error) { return extractMedia(media, f.dir, i) })
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			w.log.Warn("document image OCR failed", "file_id", f.id, "entry", media.Name, "error", err)
+			continue
+		}
+		if text == "" {
+			continue
+		}
+		count++
+		pictures++
+		if err := w.storePage(ctx, f, count, "ocr", text); err != nil {
+			return err
+		}
+	}
+	message := fmt.Sprintf("✅ %s is searchable: %d sections", f.name, count)
+	if pictures > 0 {
+		message += fmt.Sprintf(", including text from %d pictures", pictures)
+	}
+	return w.complete(ctx, f, count, message+".")
+}
+
+func (w *Worker) ocrMedia(ctx context.Context, extract func() (string, error)) (string, error) {
+	image, err := extract()
 	defer os.Remove(image)
-	if _, err := runCommand(ctx, commandTimeout, "pdftoppm", "-f", strconv.Itoa(page), "-l", strconv.Itoa(page), "-singlefile", "-r", strconv.Itoa(w.cfg.OCRDPI), "-png", "-gray", pdf, prefix); err != nil {
-		return "", err
-	}
-	return w.bestOCR(ctx, image)
-}
-
-func (w *Worker) runTesseract(ctx context.Context, path string) (string, error) {
-	return w.runTesseractPSM(ctx, path, "6")
-}
-
-// runTesseractPSM runs tesseract with an explicit page segmentation mode.
-// PSM 6 (uniform block of text) is the best default for documents and
-// screenshots, where the old default PSM 3 often mis-split the page.
-func (w *Worker) runTesseractPSM(ctx context.Context, path, psm string) (string, error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, commandTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "tesseract", path, "stdout", "--oem", "1", "--psm", psm, "-l", w.cfg.OCRLangs, "-c", "preserve_interword_spaces=1")
-	cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("tesseract: %w", err)
-	}
-	return string(out), nil
-}
-
-// bestOCR tries several cheap, single-image passes and keeps the longest
-// readable result. This matters because Telegram photos are compressed
-// and low-contrast, and one PSM rarely fits every photo. It stays
-// sequential (one image at a time) to respect the small VM, and any
-// preprocessing failure falls back to the raw pass instead of failing.
-func (w *Worker) bestOCR(ctx context.Context, path string) (string, error) {
-	best, err := w.runTesseractPSM(ctx, path, "6")
 	if err != nil {
 		return "", err
 	}
-	if utf8.RuneCountInString(strings.TrimSpace(best)) >= 20 {
-		return best, nil
-	}
-	if pre, cleanup, err := w.preprocessImage(ctx, path); err == nil {
-		defer cleanup()
-		if text, err := w.runTesseractPSM(ctx, pre, "6"); err == nil && utf8.RuneCountInString(strings.TrimSpace(text)) > utf8.RuneCountInString(strings.TrimSpace(best)) {
-			best = text
-		}
-		if utf8.RuneCountInString(strings.TrimSpace(best)) < 20 {
-			if text, err := w.runTesseractPSM(ctx, pre, "11"); err == nil && utf8.RuneCountInString(strings.TrimSpace(text)) > utf8.RuneCountInString(strings.TrimSpace(best)) {
-				best = text
-			}
-		}
-	}
-	return best, nil
+	result, err := w.engine.recognize(ctx, image)
+	return result.Text, err
 }
 
-// preprocessImage returns a grayscale, contrast-normalised, sharpened copy
-// of an image, upscaled to at least 2000 px wide if it is smaller.
-// Tesseract is very sensitive to small, low-contrast text, which is
-// exactly what compressed Telegram photos produce. Uses ImageMagick
-// (convert, falling back to magick); returns an error if neither exists.
-func (w *Worker) preprocessImage(ctx context.Context, path string) (string, func(), error) {
-	cleanup := func() {}
-	out, err := os.CreateTemp(w.cfg.TempDir, "ocr-pre-*.png")
+func (w *Worker) storePage(ctx context.Context, f *indexedFile, page int, source, body string) error {
+	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", cleanup, err
+		return err
 	}
-	outPath := out.Name()
-	_ = out.Close()
-	cleanup = func() { _ = os.Remove(outPath) }
-	width := 0
-	if info, err := runCommand(ctx, commandTimeout, "identify", "-format", "%w", path); err == nil {
-		width, _ = strconv.Atoi(strings.TrimSpace(string(info)))
+	defer tx.Rollback()
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM files WHERE id=?`, f.id).Scan(&exists); err != nil {
+		return err
 	}
-	args := []string{path, "-colorspace", "Gray", "-normalize", "-sharpen", "0x1"}
-	if width > 0 && width < 2000 {
-		args = append(args, "-resize", "2000x")
+	if exists == 0 {
+		return errFileGone
 	}
-	args = append(args, outPath)
-	for _, tool := range []string{"convert", "magick"} {
-		if _, err := runCommand(ctx, commandTimeout, tool, args...); err == nil {
-			return outPath, cleanup, nil
-		}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO file_pages(file_id,page,source,body) VALUES(?,?,?,?) ON CONFLICT(file_id,page) DO UPDATE SET source=excluded.source,body=excluded.body`, f.id, page, source, body); err != nil {
+		return err
 	}
-	cleanup()
-	return "", func() {}, fmt.Errorf("no ImageMagick convert/magick available")
+	if err := search.IndexFilePage(ctx, tx, f.id, page, f.name, f.tags, body); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (w *Worker) findImagePages(ctx context.Context, pdf string) (map[int]bool, error) {
-	out, err := runCommand(ctx, commandTimeout, "pdfimages", "-list", pdf)
+	out, err := runCommand(ctx, "pdfimages", "-list", pdf)
 	if err != nil {
 		return nil, err
 	}
@@ -513,39 +510,6 @@ func (w *Worker) findImagePages(ctx context.Context, pdf string) (map[int]bool, 
 	return found, nil
 }
 
-func (w *Worker) ocrEmbeddedImages(ctx context.Context, pdf string, page int, id int64) (string, error) {
-	prefix := filepath.Join(w.cfg.TempDir, fmt.Sprintf("sb-%d-%d-img", id, page))
-	if _, err := runCommand(ctx, commandTimeout, "pdfimages", "-f", strconv.Itoa(page), "-l", strconv.Itoa(page), "-png", pdf, prefix); err != nil {
-		return "", err
-	}
-	images, err := filepath.Glob(prefix + "*")
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		for _, image := range images {
-			_ = os.Remove(image)
-		}
-	}()
-	var texts []string
-	for _, image := range images {
-		if txt, e := w.runTesseract(ctx, image); e == nil && strings.TrimSpace(txt) != "" {
-			texts = append(texts, txt)
-		}
-	}
-	return strings.Join(texts, "\n"), nil
-}
-
-func runCommand(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, name, args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w (%s)", name, err, strings.TrimSpace(string(out)))
-	}
-	return out, nil
-}
 func (w *Worker) progress(messageID int64, text string) {
 	if messageID == 0 {
 		return

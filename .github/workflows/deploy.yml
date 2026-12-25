@@ -25,6 +25,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
+
       - name: Build Linux amd64 binary
         run: |
           mkdir -p dist

@@ -21,6 +21,7 @@ import (
 	"secondbrain/internal/scheduler"
 	"secondbrain/internal/storage"
 	"secondbrain/internal/telegram"
+	"secondbrain/internal/tracker"
 )
 
 func main() {
@@ -97,32 +98,51 @@ func main() {
 	var notifier *ntfy.Client
 	if cfg.NtfyURL != "" {
 		notifier = ntfy.New(cfg.NtfyURL, cfg.NtfyTopic, cfg.NtfyToken)
-		go monitor.Run(ctx, cfg.DataDir, database, notifier, logger)
 	}
+	go monitor.Run(ctx, cfg.DataDir, database, notifier, store != nil, func(ctx context.Context, text string) error {
+		return api.SendMessage(ctx, cfg.AllowedUserID, text)
+	}, logger)
+	trackerService := tracker.New(database, api, reminderService.Location(), cfg.AllowedUserID, logger)
+	go trackerService.Run(ctx)
 	brain := llm.NewBrain(cfg, database, api, reminderService, fileService)
+	if brain != nil {
+		brain.SetTracker(trackerService)
+	}
 	scheduleService := scheduler.New(database, api, brain, fileService, reminderService.Location(), cfg.TempDir, logger)
+	scheduleService.SetReminders(reminderService)
 	go scheduleService.Run(ctx)
-	handler := router.New(cfg, database, api, reminderService, brain, fileService, backupService, logger)
+	handler := router.New(cfg, database, api, reminderService, brain, fileService, backupService, scheduleService, trackerService, logger)
+	handler.Start(ctx)
+	defer handler.Shutdown(25 * time.Second)
 	// Best effort only: a failed menu update must never stop the bot.
 	// This gives Telegram's built-in command list without BotFather steps.
 	_ = api.SetMyCommands(ctx, []telegram.BotCommand{
-		{Command: "menu", Description: "Quick actions"},
-		{Command: "today", Description: "Today's reminders and open tasks"},
-		{Command: "note", Description: "Save a note"},
-		{Command: "find", Description: "Search notes and files locally"},
-		{Command: "remind", Description: "Set a reminder"},
-		{Command: "reminders", Description: "Upcoming reminders"},
-		{Command: "schedules", Description: "Scheduled reports and messages"},
-		{Command: "task", Description: "Add a task"},
+		{Command: "menu", Description: "All features"},
+		{Command: "today", Description: "Today's plan"},
 		{Command: "tasks", Description: "Open tasks"},
-		{Command: "done", Description: "Mark a reminder or task done"},
-		{Command: "cancel", Description: "Cancel a reminder"},
-		{Command: "files", Description: "Browse saved files"},
-		{Command: "status", Description: "Bot and VM status"},
-		{Command: "usage", Description: "LLM tokens today"},
-		{Command: "backup", Description: "Run an encrypted backup"},
-		{Command: "forget", Description: "Clear recent chat memory"},
-		{Command: "help", Description: "Show help and quick actions"},
+		{Command: "reminders", Description: "Upcoming reminders"},
+		{Command: "find", Description: "Search notes and files"},
+		{Command: "files", Description: "Browse files"},
+		{Command: "lists", Description: "Shopping and other lists"},
+		{Command: "expenses", Description: "Spending this month"},
+		{Command: "habits", Description: "Habits and streaks"},
+		{Command: "brief", Description: "Daily morning brief"},
+		{Command: "schedules", Description: "Scheduled reports and messages"},
+		{Command: "memories", Description: "Notes from this day"},
+		{Command: "remind", Description: "Set a reminder"},
+		{Command: "task", Description: "Add a task"},
+		{Command: "note", Description: "Save a note"},
+		{Command: "spent", Description: "Log an expense"},
+		{Command: "add", Description: "Add items to a list"},
+		{Command: "habit", Description: "Add a habit"},
+		{Command: "expires", Description: "Set a document expiry date"},
+		{Command: "save", Description: "Save a link to read later"},
+		{Command: "reindex", Description: "Read all images again"},
+		{Command: "status", Description: "Bot and server status"},
+		{Command: "usage", Description: "AI tokens today"},
+		{Command: "backup", Description: "Back up now"},
+		{Command: "forget", Description: "Clear chat memory"},
+		{Command: "help", Description: "How to use me"},
 	})
 	var offset int64
 	for ctx.Err() == nil {
@@ -139,7 +159,14 @@ func main() {
 			continue
 		}
 		for _, update := range updates {
-			handler.Handle(ctx, update)
+			if err := handler.Enqueue(ctx, update); err != nil {
+				logger.Error("queue update failed", "update_id", update.UpdateID, "error", err)
+				select {
+				case <-ctx.Done():
+				case <-time.After(3 * time.Second):
+				}
+				break
+			}
 			if update.UpdateID >= offset {
 				offset = update.UpdateID + 1
 			}

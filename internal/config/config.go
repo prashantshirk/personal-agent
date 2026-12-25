@@ -45,7 +45,7 @@ func Load() (Config, error) {
 		StorageBackend: value("FILE_STORAGE_BACKEND", "none"), LocalStorageDir: os.Getenv("LOCAL_STORAGE_DIR"),
 		FirecrawlAPIKey: os.Getenv("FIRECRAWL_API_KEY"), FirecrawlDailyLimit: intValue("FIRECRAWL_DAILY_LIMIT", 25), NtfyURL: os.Getenv("NTFY_URL"), NtfyTopic: value("NTFY_TOPIC", "secondbrain-alerts"), NtfyToken: os.Getenv("NTFY_TOKEN"),
 		MSGraphTokenFile: value("MSGRAPH_TOKEN_FILE", "/etc/secondbrain/msgraph.json"),
-		OCRLangs: value("OCR_LANGS", "eng"), OCRDPI: intValue("OCR_DPI", 300), OCRMinTextChars: intValue("OCR_MIN_TEXT_CHARS", 30), OCRImagePages: boolValue("OCR_IMAGE_PAGES", true),
+		OCRLangs: value("OCR_LANGS", "eng+hin+mar"), OCRDPI: intValue("OCR_DPI", 300), OCRMinTextChars: intValue("OCR_MIN_TEXT_CHARS", 30), OCRImagePages: boolValue("OCR_IMAGE_PAGES", true),
 		Timezone: value("TZ", "Asia/Kolkata"), DataDir: value("DATA_DIR", "./data"), TempDir: value("TMP_DIR", "./tmp"), GoMemLimit: value("GOMEMLIMIT", "200MiB"), HTTPTimeout: 30 * time.Second,
 	}
 	uid, err := strconv.ParseInt(os.Getenv("TELEGRAM_ALLOWED_USER_ID"), 10, 64)
